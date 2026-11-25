@@ -3,6 +3,9 @@ app.py — Mosra Energy Limited · Mining Operations Dashboard
 Entry point. Streamlit multi-page app.
 """
 
+import hashlib
+import hmac
+import os
 import streamlit as st
 
 st.set_page_config(
@@ -11,10 +14,7 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-# cutoff_lower = pd.Timestamp("2026-01-01")
-    # cutoff_upper = pd.Timestamp.today().normalize()
-    
-    # df = df[(df["DATE"] >= cutoff_lower) & (df["DATE"] <= cutoff_upper)].copy()
+
 # ── Brand CSS ────────────────────────────────────────────────────────────────
 st.markdown("""
 <style>
@@ -91,6 +91,87 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+
+# ── Authentication ───────────────────────────────────────────────────────────
+def _get_expected_password():
+    val = os.environ.get("OPS_PASSWORD")
+    if val is not None:
+        return val
+    try:
+        return st.secrets.get("OPS_PASSWORD", "MosraOps#Intel")
+    except FileNotFoundError:
+        return "MosraOps#Intel"
+
+
+def _auth_token(password):
+    return hashlib.sha256(f"mosra-ops-lock:{password}".encode()).hexdigest()[:24]
+
+
+def check_password():
+    expected = _get_expected_password()
+    expected_token = _auth_token(expected)
+
+    if st.session_state.get("ops_authenticated", False):
+        return True
+
+    # Auto-unlock if a valid "Keep me signed in" token is present in the URL
+    if hmac.compare_digest(st.query_params.get("auth", ""), expected_token):
+        st.session_state["ops_authenticated"] = True
+        return True
+
+    # Hide sidebar & page navigation while locked
+    st.markdown('<style>[data-testid="stSidebar"]{display:none}</style>', unsafe_allow_html=True)
+
+    _, col, _ = st.columns([1, 1.15, 1])
+    with col:
+        st.markdown("""
+        <div style="background:#ffffff;border:1px solid #e5e7eb;border-top:4px solid #E63329;
+                    border-radius:8px;padding:24px;margin-top:60px;margin-bottom:16px;
+                    box-shadow:0 2px 8px rgba(0,0,0,0.06);text-align:center;">
+          <div style="font-size:32px;margin-bottom:4px;">⛏️</div>
+          <div style="font-size:18px;font-weight:800;color:#111827;line-height:1.2;">
+            MOSRA ENERGY LIMITED
+          </div>
+          <div style="font-size:12px;color:#E63329;font-weight:600;letter-spacing:0.08em;margin-top:2px;">
+            MINING OPERATIONS DASHBOARD
+          </div>
+          <p style="color:#6b7280;font-size:13px;margin:10px 0 0;">
+            Authorized personnel only. Enter access password to continue.
+          </p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.form("ops_login_form"):
+            pwd = st.text_input("Password", type="password", placeholder="Enter password...", autocomplete="current-password")
+            remember = st.checkbox("Keep me signed in on this device (adds a token to URL for bookmarking)", value=True)
+            submitted = st.form_submit_button("Unlock Dashboard", use_container_width=True)
+
+        if submitted:
+            if hmac.compare_digest(pwd, expected):
+                st.session_state["ops_authenticated"] = True
+                if remember:
+                    st.query_params["auth"] = expected_token
+                st.rerun()
+            else:
+                st.error("❌ Incorrect password. Please try again.")
+
+    return False
+
+
+if not check_password():
+    st.stop()
+
+
+# ── Sidebar Lock Button ──────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("---")
+    if st.button("🔒 Lock Dashboard", use_container_width=True):
+        st.session_state["ops_authenticated"] = False
+        st.query_params.pop("auth", None)
+        st.rerun()
+
+
+# ── Main Content ─────────────────────────────────────────────────────────────
 st.markdown("""
 <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
     <span style="font-size:32px;">⛏️</span>
