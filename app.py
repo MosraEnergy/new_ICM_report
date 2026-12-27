@@ -197,9 +197,11 @@ Use the **sidebar navigation** to access each section:
 | ⛽ Upload Diesel | New DieselStock template (`Dispensing log` + `Weekly summary`) |
 | 🗄️ Upload Diesel Old | Historical master diesel files only |
 | ✏️ Manual Entry | Operational metrics & client dispatch |
+| 💰 Upload Requisitions | Weekly cumulative YTD requisition register (`Req Register YTD`) |
 
 ---
-**Sites covered:** IFCM (Idowu Falola Coal Mines) · TRCM (Tunde Ramos Coal Mines)  
+**Mining ops sites:** IFCM (Idowu Falola Coal Mines) · TRCM (Tunde Ramos Coal Mines)  
+**Requisition sites:** TRCM · IFCM · AOCM · Dekina · Pambegua  
 **Data period:** 1 Jan 2026 – present  
 """)
 

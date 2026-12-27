@@ -200,6 +200,39 @@ CREATE TABLE IF NOT EXISTS weekly_manual_metrics (
     -- Ensure one record per site per week
     CONSTRAINT uq_site_manual_week UNIQUE (site, week_start_date)
 );
+
+-- ==========================================
+-- 4. REQUISITIONS MODULE (YTD Register)
+-- ==========================================
+CREATE TABLE IF NOT EXISTS requisitions (
+    id                  BIGSERIAL PRIMARY KEY,
+    sn                  INTEGER,
+    req_no              VARCHAR(64) NOT NULL,
+    date_raised         DATE,
+    date_approved       DATE NOT NULL,
+    week_start_date     DATE GENERATED ALWAYS AS (
+        (date_approved - INTERVAL '1 day' * EXTRACT(DOW FROM date_approved)::integer)::date
+    ) STORED,
+    site                VARCHAR(50) NOT NULL,
+    raised_by           TEXT,
+    approved_by         TEXT,
+    description         TEXT,
+    qty_stated          TEXT,
+    amount_incl_vat_ngn NUMERIC(16, 2) NOT NULL DEFAULT 0,
+    wht_ngn             NUMERIC(16, 2) NOT NULL DEFAULT 0,
+    item_service        VARCHAR(50) NOT NULL,
+    amount_paid_ngn     NUMERIC(16, 2) NOT NULL DEFAULT 0,
+    outstanding_ngn     NUMERIC(16, 2) NOT NULL DEFAULT 0,
+    status              VARCHAR(32) NOT NULL DEFAULT 'Outstanding',
+    report_year         INTEGER NOT NULL,
+    source_filename     VARCHAR(255),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_req_site_approved ON requisitions (site, date_approved);
+CREATE INDEX IF NOT EXISTS idx_req_week_start ON requisitions (week_start_date);
+CREATE INDEX IF NOT EXISTS idx_req_year ON requisitions (report_year);
+CREATE INDEX IF NOT EXISTS idx_req_category ON requisitions (item_service);
 """
 
 def setup():
@@ -210,7 +243,7 @@ def setup():
         with conn.cursor() as cur:
             cur.execute(DDL)
         conn.close()
-        print("✅ Database updated successfully (Diesel, Coal Inventory, and Manual Metrics tables active).")
+        print("✅ Database updated successfully (Diesel, Coal Inventory, Manual Metrics, and Requisitions tables active).")
     except Exception as e:
         print(f"❌ Error: {e}")
         sys.exit(1)
