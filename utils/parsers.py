@@ -684,3 +684,276 @@ def parse_diesel_excel_new(file_bytes: bytes, site: str | None = None):
     return rows, summary, warnings
 
 
+
+
+# =============================================================================
+# REQUISITIONS YTD REGISTER PARSER
+# =============================================================================
+
+_REQ_CANONICAL_SITES = {
+    "TRCM": "TRCM",
+    "IFCM": "IFCM",
+    "AOCM": "AOCM",
+    "DEKINA": "Dekina",
+    "PAMBEGUA": "Pambegua",
+}
+
+_REQ_CANONICAL_CATEGORIES = {
+    "PARTS": "Parts",
+    "DIESEL": "Diesel",
+    "CONSUMABLES": "Consumables",
+    "SERVICES": "Services",
+    "OTHER": "Other",
+}
+
+
+def _safe_float(val, default=0.0):
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return default
+    if isinstance(val, Real):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    text = str(val).replace(",", "").replace("₦", "").strip()
+    if not text or text in {"-", "—", "nan", "None"}:
+        return default
+    try:
+        f = float(text)
+        return f if math.isfinite(f) else default
+    except ValueError:
+        return default
+
+
+def _safe_date(val):
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return None
+    ts = pd.to_datetime(val, errors="coerce")
+    if pd.isna(ts):
+        return None
+    return ts.date()
+
+
+def parse_requisition_excel(file_bytes: bytes):
+    """Parse the 'Req Register YTD' sheet from the Mosra Requisition Report workbook.
+
+    Returns:
+        rows (list[dict]): Cleaned requisition line items ready for DB insertion.
+        summary (dict): Workbook metadata, calculated totals, and summary-table
+            reconciliation values.
+        warnings (list[str]): Non-fatal data quality notices (e.g., typo years in Date Raised).
+    """
+    stream = io.BytesIO(file_bytes)
+    xls = pd.ExcelFile(stream, engine="openpyxl")
+    target_sheet = None
+    for name in xls.sheet_names:
+        if name.strip().lower() == "req register ytd":
+            target_sheet = name
+            break
+    if not target_sheet:
+        raise ValueError(
+            f"Sheet 'Req Register YTD' not found. Available sheets: {', '.join(xls.sheet_names)}"
+        )
+
+    raw = pd.read_excel(xls, sheet_name=target_sheet, header=None)
+    warnings: list[str] = []
+
+    # 1. Extract period dates & summary totals from top section (if present)
+    period_from = None
+    period_to = None
+    stated_total = None
+    stated_paid = None
+    stated_outstanding = None
+
+    for idx in range(min(25, len(raw))):
+        row_vals = raw.iloc[idx].tolist()
+        c0 = str(row_vals[0]).strip().lower() if pd.notna(row_vals[0]) else ""
+        if c0 == "period from":
+            period_from = _safe_date(row_vals[1] if len(row_vals) > 1 else None)
+            period_to = _safe_date(row_vals[3] if len(row_vals) > 3 else None)
+        elif c0 == "total" and len(row_vals) >= 9:
+            t_val = _safe_float(row_vals[6], default=None)
+            p_val = _safe_float(row_vals[7], default=None)
+            o_val = _safe_float(row_vals[8], default=None)
+            if t_val is not None and t_val > 0:
+                stated_total = t_val
+                stated_paid = p_val
+                stated_outstanding = o_val
+
+    # 2. Locate the requisition table header row dynamically
+    header_row_idx = None
+    for idx in range(min(40, len(raw))):
+        normalized = [
+            str(v).strip().lower() if pd.notna(v) else ""
+            for v in raw.iloc[idx].tolist()
+        ]
+        if "req no." in normalized and "date approved" in normalized:
+            header_row_idx = idx
+            break
+
+    if header_row_idx is None:
+        raise ValueError(
+            "Could not locate the Requisition List header row ('Req No.', 'Date Approved') "
+            "in 'Req Register YTD'."
+        )
+
+    headers = [str(v).strip() if pd.notna(v) else f"col_{i}" for i, v in enumerate(raw.iloc[header_row_idx].tolist())]
+    df = raw.iloc[header_row_idx + 1:].copy()
+    df.columns = headers
+    df = df.dropna(how="all")
+
+    col_lookup = {c.lower().strip(): c for c in df.columns}
+
+    def _col(*candidates):
+        for cand in candidates:
+            if cand.lower() in col_lookup:
+                return col_lookup[cand.lower()]
+        return None
+
+    c_sn = _col("sn")
+    c_req_no = _col("req no.", "req no")
+    c_date_raised = _col("date raised")
+    c_date_approved = _col("date approved")
+    c_site = _col("site")
+    c_raised_by = _col("raised by")
+    c_approved_by = _col("approved by (final)", "approved by")
+    c_desc = _col("description")
+    c_qty = _col("qty (as stated)", "qty")
+    c_amt = _col("amount incl. vat (₦)", "amount incl. vat", "amount")
+    c_wht = _col("wht (₦)", "wht")
+    c_cat = _col("item / service", "item/service", "category")
+    c_paid = _col("amount paid (₦)", "amount paid")
+    c_out = _col("outstanding (₦)", "outstanding")
+    c_status = _col("status")
+
+    required_cols = {"Req No.": c_req_no, "Date Approved": c_date_approved, "Site": c_site, "Amount incl. VAT (₦)": c_amt}
+    missing = [k for k, v in required_cols.items() if v is None]
+    if missing:
+        raise ValueError(f"Missing required column(s) in 'Req Register YTD': {', '.join(missing)}")
+
+    rows: list[dict] = []
+    bad_raised_dates = 0
+    skipped_rows = 0
+
+    for _, r in df.iterrows():
+        req_no_raw = r[c_req_no] if c_req_no else None
+        if pd.isna(req_no_raw) or not str(req_no_raw).strip():
+            skipped_rows += 1
+            continue
+        req_no = str(req_no_raw).strip()
+        if req_no.lower() in {"total", "grand total", "req no."}:
+            continue
+
+        date_approved = _safe_date(r[c_date_approved])
+        if date_approved is None:
+            skipped_rows += 1
+            continue
+
+        date_raised = _safe_date(r[c_date_raised]) if c_date_raised else None
+        if date_raised is not None and (date_raised.year < 2020 or date_raised.year > 2030):
+            bad_raised_dates += 1
+            date_raised = None
+
+        site_raw = str(r[c_site]).strip() if pd.notna(r[c_site]) else "Unknown"
+        site = _REQ_CANONICAL_SITES.get(site_raw.upper(), site_raw)
+
+        cat_raw = str(r[c_cat]).strip() if (c_cat and pd.notna(r[c_cat])) else "Other"
+        item_service = _REQ_CANONICAL_CATEGORIES.get(cat_raw.upper(), cat_raw)
+
+        amount_incl_vat = round(_safe_float(r[c_amt]), 2)
+        wht = round(_safe_float(r[c_wht]), 2) if c_wht else 0.0
+        amount_paid = round(_safe_float(r[c_paid]), 2) if c_paid else 0.0
+        outstanding = round(_safe_float(r[c_out]), 2) if c_out else max(0.0, round(amount_incl_vat - wht - amount_paid, 2))
+
+        status_raw = str(r[c_status]).strip() if (c_status and pd.notna(r[c_status])) else ""
+        if not status_raw:
+            if outstanding <= 0.05:
+                status = "Paid"
+            elif amount_paid > 0:
+                status = "Part-paid"
+            else:
+                status = "Outstanding"
+        else:
+            status = status_raw
+
+        sn_val = None
+        if c_sn and pd.notna(r[c_sn]):
+            try:
+                sn_val = int(float(r[c_sn]))
+            except (ValueError, TypeError):
+                sn_val = None
+
+        qty_val = None
+        if c_qty and pd.notna(r[c_qty]):
+            q_str = str(r[c_qty]).strip()
+            if q_str and q_str.lower() != "nan":
+                qty_val = q_str
+
+        rows.append({
+            "sn": sn_val,
+            "req_no": req_no,
+            "date_raised": date_raised,
+            "date_approved": date_approved,
+            "site": site,
+            "raised_by": str(r[c_raised_by]).strip() if (c_raised_by and pd.notna(r[c_raised_by])) else "",
+            "approved_by": str(r[c_approved_by]).strip() if (c_approved_by and pd.notna(r[c_approved_by])) else "",
+            "description": str(r[c_desc]).strip() if (c_desc and pd.notna(r[c_desc])) else "",
+            "qty_stated": qty_val,
+            "amount_incl_vat_ngn": amount_incl_vat,
+            "wht_ngn": wht,
+            "item_service": item_service,
+            "amount_paid_ngn": amount_paid,
+            "outstanding_ngn": outstanding,
+            "status": status,
+        })
+
+    if not rows:
+        raise ValueError("No valid requisition rows were parsed from 'Req Register YTD'.")
+
+    if bad_raised_dates:
+        warnings.append(
+            f"{bad_raised_dates} row(s) had out-of-range 'Date Raised' years (<2020 or >2030) "
+            "and were set to NULL. Dashboard filtering uses 'Date Approved'."
+        )
+    if skipped_rows:
+        warnings.append(f"Skipped {skipped_rows} blank or incomplete row(s).")
+
+    # Determine report_year from period_from or modal approved year
+    if period_from is not None:
+        report_year = period_from.year
+    else:
+        year_counts = Counter(row["date_approved"].year for row in rows)
+        report_year = year_counts.most_common(1)[0][0]
+
+    for row in rows:
+        row["report_year"] = report_year
+
+    calc_total = round(sum(r["amount_incl_vat_ngn"] for r in rows), 2)
+    calc_paid = round(sum(r["amount_paid_ngn"] for r in rows), 2)
+    calc_outstanding = round(sum(r["outstanding_ngn"] for r in rows), 2)
+    calc_wht = round(sum(r["wht_ngn"] for r in rows), 2)
+
+    if stated_total is not None and abs(calc_total - stated_total) > 1.0:
+        warnings.append(
+            f"Summary total mismatch: workbook states ₦{stated_total:,.2f}, "
+            f"parsed rows total ₦{calc_total:,.2f}."
+        )
+
+    approved_dates = [r["date_approved"] for r in rows]
+    summary = {
+        "report_year": report_year,
+        "period_from": period_from or min(approved_dates),
+        "period_to": period_to or max(approved_dates),
+        "date_approved_min": min(approved_dates),
+        "date_approved_max": max(approved_dates),
+        "row_count": len(rows),
+        "unique_req_count": len({r["req_no"] for r in rows}),
+        "sites": sorted({r["site"] for r in rows}),
+        "categories": sorted({r["item_service"] for r in rows}),
+        "calc_total_ngn": calc_total,
+        "calc_paid_ngn": calc_paid,
+        "calc_outstanding_ngn": calc_outstanding,
+        "calc_wht_ngn": calc_wht,
+        "stated_total_ngn": stated_total,
+        "stated_paid_ngn": stated_paid,
+        "stated_outstanding_ngn": stated_outstanding,
+    }
+    return rows, summary, warnings
