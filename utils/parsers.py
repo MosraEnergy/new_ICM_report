@@ -4,6 +4,8 @@ Data extraction and cleaning helpers for Mosra Energy Excel/CSV uploads.
 """
 
 import pandas as pd
+import openpyxl
+import datetime
 import re
 import io
 import math
@@ -687,28 +689,32 @@ def parse_diesel_excel_new(file_bytes: bytes, site: str | None = None):
 
 
 # =============================================================================
-# REQUISITIONS YTD REGISTER PARSER
+# REQUISITIONS REGISTER PARSER (Multi-Year 2025+ Template — 'Req List' Sheet)
 # =============================================================================
 
 _REQ_CANONICAL_SITES = {
     "TRCM": "TRCM",
     "IFCM": "IFCM",
     "AOCM": "AOCM",
-    "DEKINA": "Dekina",
+    "HQ": "HQ",
     "PAMBEGUA": "Pambegua",
+    "DEKINA-COAL": "Dekina-Coal",
 }
 
-_REQ_CANONICAL_CATEGORIES = {
-    "PARTS": "Parts",
-    "DIESEL": "Diesel",
-    "CONSUMABLES": "Consumables",
-    "SERVICES": "Services",
-    "OTHER": "Other",
+_REQ_CANONICAL_STATUSES = {
+    "PAID": "Paid",
+    "PART-PAID": "Part-paid",
+    "PART PAID": "Part-paid",
+    "PARTIALLY PAID": "Part-paid",
+    "OUTSTANDING": "Outstanding",
+    "UNPAID": "Outstanding",
 }
 
 
 def _safe_float(val, default=0.0):
     if val is None or (isinstance(val, float) and math.isnan(val)):
+        return default
+    if isinstance(val, bool):
         return default
     if isinstance(val, Real):
         f = float(val)
@@ -726,187 +732,228 @@ def _safe_float(val, default=0.0):
 def _safe_date(val):
     if val is None or (isinstance(val, float) and math.isnan(val)):
         return None
+    if isinstance(val, datetime.datetime):
+        return val.date()
+    if isinstance(val, datetime.date):
+        return val
     ts = pd.to_datetime(val, errors="coerce")
     if pd.isna(ts):
         return None
     return ts.date()
 
 
+def _clean_text(val, default=""):
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return default
+    text = str(val).replace("\xa0", " ").strip()
+    if not text or text.lower() in {"nan", "none"}:
+        return default
+    return text
+
+
 def parse_requisition_excel(file_bytes: bytes):
-    """Parse the 'Req Register YTD' sheet from the Mosra Requisition Report workbook.
+    """Parse the 'Req List' sheet from the multi-year (2025+) Requisition Report workbook.
+
+    Inspects ONLY the 'Req List' worksheet regardless of how many other sheets exist
+    in the workbook. Assigns each row's `report_year` from its own `Date Approved`
+    so cumulative multi-year workbooks (starting from 2025) are stored and refreshed
+    accurately by approval year.
 
     Returns:
         rows (list[dict]): Cleaned requisition line items ready for DB insertion.
-        summary (dict): Workbook metadata, calculated totals, and summary-table
-            reconciliation values.
+        summary (dict): Workbook metadata, years covered, and calculated totals.
         warnings (list[str]): Non-fatal data quality notices (e.g., typo years in Date Raised).
     """
     stream = io.BytesIO(file_bytes)
-    xls = pd.ExcelFile(stream, engine="openpyxl")
-    target_sheet = None
-    for name in xls.sheet_names:
-        if name.strip().lower() == "req register ytd":
-            target_sheet = name
-            break
-    if not target_sheet:
-        raise ValueError(
-            f"Sheet 'Req Register YTD' not found. Available sheets: {', '.join(xls.sheet_names)}"
-        )
+    wb = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+    try:
+        sheet_names = list(wb.sheetnames)
+        target_sheet = None
+        for name in sheet_names:
+            if name.strip().lower() == "req list":
+                target_sheet = name
+                break
+        if not target_sheet:
+            raise ValueError(
+                f"Sheet 'Req List' not found. Available sheets: {', '.join(sheet_names)}"
+            )
 
-    raw = pd.read_excel(xls, sheet_name=target_sheet, header=None)
-    warnings: list[str] = []
+        ws = wb[target_sheet]
+        row_iter = ws.iter_rows(values_only=True)
 
-    # 1. Extract period dates & summary totals from top section (if present)
-    period_from = None
-    period_to = None
-    stated_total = None
-    stated_paid = None
-    stated_outstanding = None
+        # 1. Locate the header row dynamically within the first 25 rows
+        header_row = None
+        for idx, raw_row in enumerate(row_iter):
+            if idx >= 25:
+                break
+            normalized = [_clean_text(v).lower() for v in raw_row]
+            if (
+                ("req no." in normalized or "req no" in normalized or "requisition no." in normalized)
+                and "date approved" in normalized
+            ):
+                header_row = list(raw_row)
+                break
 
-    for idx in range(min(25, len(raw))):
-        row_vals = raw.iloc[idx].tolist()
-        c0 = str(row_vals[0]).strip().lower() if pd.notna(row_vals[0]) else ""
-        if c0 == "period from":
-            period_from = _safe_date(row_vals[1] if len(row_vals) > 1 else None)
-            period_to = _safe_date(row_vals[3] if len(row_vals) > 3 else None)
-        elif c0 == "total" and len(row_vals) >= 9:
-            t_val = _safe_float(row_vals[6], default=None)
-            p_val = _safe_float(row_vals[7], default=None)
-            o_val = _safe_float(row_vals[8], default=None)
-            if t_val is not None and t_val > 0:
-                stated_total = t_val
-                stated_paid = p_val
-                stated_outstanding = o_val
+        if header_row is None:
+            raise ValueError(
+                "Could not locate the requisition header row ('Req No.', 'Date Approved') "
+                f"in '{target_sheet}'."
+            )
 
-    # 2. Locate the requisition table header row dynamically
-    header_row_idx = None
-    for idx in range(min(40, len(raw))):
-        normalized = [
-            str(v).strip().lower() if pd.notna(v) else ""
-            for v in raw.iloc[idx].tolist()
-        ]
-        if "req no." in normalized and "date approved" in normalized:
-            header_row_idx = idx
-            break
+        col_lookup: dict[str, int] = {}
+        for idx, v in enumerate(header_row):
+            key = _clean_text(v).lower()
+            if key and key not in col_lookup:
+                col_lookup[key] = idx
 
-    if header_row_idx is None:
-        raise ValueError(
-            "Could not locate the Requisition List header row ('Req No.', 'Date Approved') "
-            "in 'Req Register YTD'."
-        )
+        def _col(*candidates):
+            for cand in candidates:
+                idx = col_lookup.get(cand.lower())
+                if idx is not None:
+                    return idx
+            return None
 
-    headers = [str(v).strip() if pd.notna(v) else f"col_{i}" for i, v in enumerate(raw.iloc[header_row_idx].tolist())]
-    df = raw.iloc[header_row_idx + 1:].copy()
-    df.columns = headers
-    df = df.dropna(how="all")
+        c_sn = _col("sn", "s/n")
+        c_req_no = _col("req no.", "req no", "requisition no.", "requisition no")
+        c_date_raised = _col("date raised")
+        c_date_approved = _col("date approved")
+        c_entity = _col("entity", "company")
+        c_project = _col("project", "contract/ project", "contract / project")
+        c_site = _col("site")
+        c_raised_by = _col("raised by", "requisitioner")
+        c_approved_by = _col("approved by (final)", "approved by")
+        c_desc = _col("description", "purpose of payment")
+        c_qty = _col("qty (as stated)", "qty")
+        c_amt = _col("amount incl. vat (₦)", "amount incl. vat", "amount (₦)", "amount")
+        c_wht = _col("wht (₦)", "wht")
+        c_cat = _col("item / service", "item/service", "category")
+        c_coa = _col("coa account", "account")
+        c_paid = _col("amount paid (₦)", "amount paid")
+        c_out = _col("outstanding (₦)", "outstanding")
+        c_status = _col("status")
+        c_paid_from = _col("paid from")
+        c_payables_id = _col("payables line id")
 
-    col_lookup = {c.lower().strip(): c for c in df.columns}
+        required_cols = {
+            "Req No.": c_req_no,
+            "Date Approved": c_date_approved,
+            "Site": c_site,
+            "Amount incl. VAT (₦)": c_amt,
+        }
+        missing = [k for k, v in required_cols.items() if v is None]
+        if missing:
+            raise ValueError(
+                f"Missing required column(s) in '{target_sheet}': {', '.join(missing)}"
+            )
 
-    def _col(*candidates):
-        for cand in candidates:
-            if cand.lower() in col_lookup:
-                return col_lookup[cand.lower()]
-        return None
+        def _get(r, idx):
+            if idx is None or idx >= len(r):
+                return None
+            return r[idx]
 
-    c_sn = _col("sn")
-    c_req_no = _col("req no.", "req no")
-    c_date_raised = _col("date raised")
-    c_date_approved = _col("date approved")
-    c_site = _col("site")
-    c_raised_by = _col("raised by")
-    c_approved_by = _col("approved by (final)", "approved by")
-    c_desc = _col("description")
-    c_qty = _col("qty (as stated)", "qty")
-    c_amt = _col("amount incl. vat (₦)", "amount incl. vat", "amount")
-    c_wht = _col("wht (₦)", "wht")
-    c_cat = _col("item / service", "item/service", "category")
-    c_paid = _col("amount paid (₦)", "amount paid")
-    c_out = _col("outstanding (₦)", "outstanding")
-    c_status = _col("status")
+        rows: list[dict] = []
+        warnings: list[str] = []
+        bad_raised_dates = 0
+        skipped_rows = 0
+        unmapped_site_rows = 0
 
-    required_cols = {"Req No.": c_req_no, "Date Approved": c_date_approved, "Site": c_site, "Amount incl. VAT (₦)": c_amt}
-    missing = [k for k, v in required_cols.items() if v is None]
-    if missing:
-        raise ValueError(f"Missing required column(s) in 'Req Register YTD': {', '.join(missing)}")
+        for raw_row in row_iter:
+            if not raw_row or not any(v is not None for v in raw_row):
+                continue
 
-    rows: list[dict] = []
-    bad_raised_dates = 0
-    skipped_rows = 0
+            req_no = _clean_text(_get(raw_row, c_req_no))
+            if not req_no:
+                skipped_rows += 1
+                continue
+            if req_no.lower() in {"total", "grand total", "req no.", "req no"}:
+                continue
 
-    for _, r in df.iterrows():
-        req_no_raw = r[c_req_no] if c_req_no else None
-        if pd.isna(req_no_raw) or not str(req_no_raw).strip():
-            skipped_rows += 1
-            continue
-        req_no = str(req_no_raw).strip()
-        if req_no.lower() in {"total", "grand total", "req no."}:
-            continue
+            date_approved = _safe_date(_get(raw_row, c_date_approved))
+            if date_approved is None:
+                skipped_rows += 1
+                continue
 
-        date_approved = _safe_date(r[c_date_approved])
-        if date_approved is None:
-            skipped_rows += 1
-            continue
+            date_raised = _safe_date(_get(raw_row, c_date_raised))
+            if date_raised is not None and (date_raised.year < 2020 or date_raised.year > 2030):
+                bad_raised_dates += 1
+                date_raised = None
 
-        date_raised = _safe_date(r[c_date_raised]) if c_date_raised else None
-        if date_raised is not None and (date_raised.year < 2020 or date_raised.year > 2030):
-            bad_raised_dates += 1
-            date_raised = None
+            entity = _clean_text(_get(raw_row, c_entity), default="Unknown")
+            project = _clean_text(_get(raw_row, c_project), default="")
 
-        site_raw = str(r[c_site]).strip() if pd.notna(r[c_site]) else "Unknown"
-        site = _REQ_CANONICAL_SITES.get(site_raw.upper(), site_raw)
+            site_raw = _clean_text(_get(raw_row, c_site), default="Unknown")
+            site = _REQ_CANONICAL_SITES.get(site_raw.upper(), site_raw)
+            if "check" in site.lower() and "project sites" in site.lower():
+                unmapped_site_rows += 1
 
-        cat_raw = str(r[c_cat]).strip() if (c_cat and pd.notna(r[c_cat])) else "Other"
-        item_service = _REQ_CANONICAL_CATEGORIES.get(cat_raw.upper(), cat_raw)
+            item_service = _clean_text(_get(raw_row, c_cat), default="Other")
+            coa_account = _clean_text(_get(raw_row, c_coa), default="")
 
-        amount_incl_vat = round(_safe_float(r[c_amt]), 2)
-        wht = round(_safe_float(r[c_wht]), 2) if c_wht else 0.0
-        amount_paid = round(_safe_float(r[c_paid]), 2) if c_paid else 0.0
-        outstanding = round(_safe_float(r[c_out]), 2) if c_out else max(0.0, round(amount_incl_vat - wht - amount_paid, 2))
+            amount_incl_vat = round(_safe_float(_get(raw_row, c_amt)), 2)
+            wht = round(_safe_float(_get(raw_row, c_wht)), 2)
+            amount_paid = round(_safe_float(_get(raw_row, c_paid)), 2)
 
-        status_raw = str(r[c_status]).strip() if (c_status and pd.notna(r[c_status])) else ""
-        if not status_raw:
-            if outstanding <= 0.05:
-                status = "Paid"
-            elif amount_paid > 0:
-                status = "Part-paid"
+            out_raw = _get(raw_row, c_out)
+            out_parsed = _safe_float(out_raw, default=None)
+            if out_parsed is not None:
+                outstanding = round(out_parsed, 2)
             else:
-                status = "Outstanding"
-        else:
-            status = status_raw
+                calc_out = round(amount_incl_vat - wht - amount_paid, 2)
+                outstanding = 0.0 if calc_out < 0.05 else calc_out
 
-        sn_val = None
-        if c_sn and pd.notna(r[c_sn]):
-            try:
-                sn_val = int(float(r[c_sn]))
-            except (ValueError, TypeError):
-                sn_val = None
+            status_raw = _clean_text(_get(raw_row, c_status))
+            if status_raw:
+                status = _REQ_CANONICAL_STATUSES.get(status_raw.upper(), status_raw)
+            else:
+                if outstanding < 1.0:
+                    status = "Paid"
+                elif amount_paid > 0:
+                    status = "Part-paid"
+                else:
+                    status = "Outstanding"
 
-        qty_val = None
-        if c_qty and pd.notna(r[c_qty]):
-            q_str = str(r[c_qty]).strip()
-            if q_str and q_str.lower() != "nan":
-                qty_val = q_str
+            sn_val = None
+            sn_raw = _get(raw_row, c_sn)
+            if sn_raw is not None:
+                try:
+                    sn_val = int(float(sn_raw))
+                except (ValueError, TypeError):
+                    sn_val = None
 
-        rows.append({
-            "sn": sn_val,
-            "req_no": req_no,
-            "date_raised": date_raised,
-            "date_approved": date_approved,
-            "site": site,
-            "raised_by": str(r[c_raised_by]).strip() if (c_raised_by and pd.notna(r[c_raised_by])) else "",
-            "approved_by": str(r[c_approved_by]).strip() if (c_approved_by and pd.notna(r[c_approved_by])) else "",
-            "description": str(r[c_desc]).strip() if (c_desc and pd.notna(r[c_desc])) else "",
-            "qty_stated": qty_val,
-            "amount_incl_vat_ngn": amount_incl_vat,
-            "wht_ngn": wht,
-            "item_service": item_service,
-            "amount_paid_ngn": amount_paid,
-            "outstanding_ngn": outstanding,
-            "status": status,
-        })
+            qty_str = _clean_text(_get(raw_row, c_qty))
+            qty_val = qty_str if qty_str else None
+
+            paid_from = _clean_text(_get(raw_row, c_paid_from), default="")
+            payables_line_id = _clean_text(_get(raw_row, c_payables_id), default="")
+
+            rows.append({
+                "sn": sn_val,
+                "req_no": req_no,
+                "date_raised": date_raised,
+                "date_approved": date_approved,
+                "entity": entity,
+                "project": project,
+                "site": site,
+                "raised_by": _clean_text(_get(raw_row, c_raised_by), default=""),
+                "approved_by": _clean_text(_get(raw_row, c_approved_by), default=""),
+                "description": _clean_text(_get(raw_row, c_desc), default=""),
+                "qty_stated": qty_val,
+                "amount_incl_vat_ngn": amount_incl_vat,
+                "wht_ngn": wht,
+                "item_service": item_service,
+                "coa_account": coa_account,
+                "amount_paid_ngn": amount_paid,
+                "outstanding_ngn": outstanding,
+                "status": status,
+                "paid_from": paid_from,
+                "payables_line_id": payables_line_id,
+                "report_year": date_approved.year,
+            })
+    finally:
+        wb.close()
 
     if not rows:
-        raise ValueError("No valid requisition rows were parsed from 'Req Register YTD'.")
+        raise ValueError(f"No valid requisition rows were parsed from '{target_sheet}'.")
 
     if bad_raised_dates:
         warnings.append(
@@ -914,46 +961,43 @@ def parse_requisition_excel(file_bytes: bytes):
             "and were set to NULL. Dashboard filtering uses 'Date Approved'."
         )
     if skipped_rows:
-        warnings.append(f"Skipped {skipped_rows} blank or incomplete row(s).")
+        warnings.append(f"Skipped {skipped_rows} blank or incomplete row(s) without Req No. or Date Approved.")
+    if unmapped_site_rows:
+        warnings.append(
+            f"{unmapped_site_rows} row(s) have an unmapped Project Site ('Check – add to Project Sites')."
+        )
 
-    # Determine report_year from period_from or modal approved year
-    if period_from is not None:
-        report_year = period_from.year
-    else:
-        year_counts = Counter(row["date_approved"].year for row in rows)
-        report_year = year_counts.most_common(1)[0][0]
-
-    for row in rows:
-        row["report_year"] = report_year
+    years_covered = sorted({r["report_year"] for r in rows})
+    year_counts = Counter(r["report_year"] for r in rows)
+    report_year = max(years_covered)
 
     calc_total = round(sum(r["amount_incl_vat_ngn"] for r in rows), 2)
     calc_paid = round(sum(r["amount_paid_ngn"] for r in rows), 2)
     calc_outstanding = round(sum(r["outstanding_ngn"] for r in rows), 2)
     calc_wht = round(sum(r["wht_ngn"] for r in rows), 2)
 
-    if stated_total is not None and abs(calc_total - stated_total) > 1.0:
-        warnings.append(
-            f"Summary total mismatch: workbook states ₦{stated_total:,.2f}, "
-            f"parsed rows total ₦{calc_total:,.2f}."
-        )
-
     approved_dates = [r["date_approved"] for r in rows]
     summary = {
+        "sheet_name": target_sheet,
+        "sheet_count": len(sheet_names),
         "report_year": report_year,
-        "period_from": period_from or min(approved_dates),
-        "period_to": period_to or max(approved_dates),
+        "years": years_covered,
+        "year_counts": dict(sorted(year_counts.items())),
+        "period_from": min(approved_dates),
+        "period_to": max(approved_dates),
         "date_approved_min": min(approved_dates),
         "date_approved_max": max(approved_dates),
         "row_count": len(rows),
         "unique_req_count": len({r["req_no"] for r in rows}),
+        "entities": sorted({r["entity"] for r in rows}),
         "sites": sorted({r["site"] for r in rows}),
         "categories": sorted({r["item_service"] for r in rows}),
         "calc_total_ngn": calc_total,
         "calc_paid_ngn": calc_paid,
         "calc_outstanding_ngn": calc_outstanding,
         "calc_wht_ngn": calc_wht,
-        "stated_total_ngn": stated_total,
-        "stated_paid_ngn": stated_paid,
-        "stated_outstanding_ngn": stated_outstanding,
+        "stated_total_ngn": None,
+        "stated_paid_ngn": None,
+        "stated_outstanding_ngn": None,
     }
     return rows, summary, warnings
