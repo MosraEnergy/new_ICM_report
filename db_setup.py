@@ -202,7 +202,7 @@ CREATE TABLE IF NOT EXISTS weekly_manual_metrics (
 );
 
 -- ==========================================
--- 4. REQUISITIONS MODULE (YTD Register)
+-- 4. REQUISITIONS MODULE (Multi-Year Register: 2025+)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS requisitions (
     id                  BIGSERIAL PRIMARY KEY,
@@ -213,26 +213,42 @@ CREATE TABLE IF NOT EXISTS requisitions (
     week_start_date     DATE GENERATED ALWAYS AS (
         (date_approved - INTERVAL '1 day' * EXTRACT(DOW FROM date_approved)::integer)::date
     ) STORED,
-    site                VARCHAR(50) NOT NULL,
+    entity              VARCHAR(64) NOT NULL DEFAULT 'MEL',
+    project             TEXT,
+    site                VARCHAR(100) NOT NULL,
     raised_by           TEXT,
     approved_by         TEXT,
     description         TEXT,
     qty_stated          TEXT,
     amount_incl_vat_ngn NUMERIC(16, 2) NOT NULL DEFAULT 0,
     wht_ngn             NUMERIC(16, 2) NOT NULL DEFAULT 0,
-    item_service        VARCHAR(50) NOT NULL,
+    item_service        VARCHAR(100) NOT NULL,
+    coa_account         VARCHAR(120),
     amount_paid_ngn     NUMERIC(16, 2) NOT NULL DEFAULT 0,
     outstanding_ngn     NUMERIC(16, 2) NOT NULL DEFAULT 0,
     status              VARCHAR(32) NOT NULL DEFAULT 'Outstanding',
+    paid_from           TEXT,
+    payables_line_id    VARCHAR(64),
     report_year         INTEGER NOT NULL,
     source_filename     VARCHAR(255),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Idempotent schema migration for existing requisitions tables
+ALTER TABLE requisitions ADD COLUMN IF NOT EXISTS entity VARCHAR(64) NOT NULL DEFAULT 'MEL';
+ALTER TABLE requisitions ADD COLUMN IF NOT EXISTS project TEXT;
+ALTER TABLE requisitions ADD COLUMN IF NOT EXISTS coa_account VARCHAR(120);
+ALTER TABLE requisitions ADD COLUMN IF NOT EXISTS paid_from TEXT;
+ALTER TABLE requisitions ADD COLUMN IF NOT EXISTS payables_line_id VARCHAR(64);
+ALTER TABLE requisitions ALTER COLUMN site TYPE VARCHAR(100);
+ALTER TABLE requisitions ALTER COLUMN item_service TYPE VARCHAR(100);
+
 CREATE INDEX IF NOT EXISTS idx_req_site_approved ON requisitions (site, date_approved);
+CREATE INDEX IF NOT EXISTS idx_req_entity_approved ON requisitions (entity, date_approved);
 CREATE INDEX IF NOT EXISTS idx_req_week_start ON requisitions (week_start_date);
 CREATE INDEX IF NOT EXISTS idx_req_year ON requisitions (report_year);
 CREATE INDEX IF NOT EXISTS idx_req_category ON requisitions (item_service);
+CREATE INDEX IF NOT EXISTS idx_req_status ON requisitions (status);
 """
 
 def setup():
