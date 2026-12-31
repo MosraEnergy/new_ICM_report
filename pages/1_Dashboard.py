@@ -4,6 +4,7 @@ Dark mode theme. Supports WoW, MoM, YTD, and YoY comparison views.
 Features a 3-tab layout with comprehensive per-site analytics, compact dynamic KPIs, and a split-width mining efficiency analysis section.
 """
 
+import html
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -114,12 +115,21 @@ with col_ctrl1:
         help="WoW (Week vs Week), MoM (Full Month vs Prior Month), YTD (No delta), YoY (YTD vs Prior Year YTD)"
     )
 
-# Check safely whether the requisitions table has been created
+# Check safely whether the requisitions table and new template columns exist
+has_req_new_cols = False
 try:
     _req_reg = fetch_one("SELECT to_regclass('public.requisitions') AS tbl")
     has_req_table = bool(_req_reg and _req_reg.get("tbl"))
+    if has_req_table:
+        _req_cols = fetch_all(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'requisitions'"
+        )
+        _req_col_set = {r["column_name"] for r in _req_cols}
+        has_req_new_cols = {"entity", "project", "coa_account", "paid_from", "payables_line_id"}.issubset(_req_col_set)
 except Exception:
     has_req_table = False
+    has_req_new_cols = False
 
 req_weeks_union = (
     "\n        UNION\n        SELECT week_start_date FROM requisitions"
@@ -906,7 +916,7 @@ with tab_ifcm:
     render_site_tab("IFCM", ifcm_m, pifcm_m, ifcm_c, pifcm_c, ifcm_d, pifcm_d, ifcm_di, pifcm_di, ifcm_r, pifcm_r)
 
 # ════════════════════════════════════════════════════════════════════════════
-# TAB 4: REQUISITIONS ANALYSIS (ALL 5 SITES)
+# TAB 4: REQUISITIONS ANALYSIS (MULTI-YEAR 2025+ · ALL ENTITIES & SITES)
 # ════════════════════════════════════════════════════════════════════════════
 with tab_req:
     if not has_req_table:
@@ -917,296 +927,870 @@ with tab_req:
             unsafe_allow_html=True,
         )
     else:
-        st.markdown('<div class="sec-hdr">Requisitions Analysis — All Sites</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sec-hdr">Requisitions Analysis — All Entities & Sites (2025+)</div>', unsafe_allow_html=True)
 
-        # Available filter values from DB
-        _req_meta = fetch_all("SELECT DISTINCT site FROM requisitions ORDER BY site")
-        all_req_sites = [r["site"] for r in _req_meta] or ["TRCM", "IFCM", "AOCM", "Dekina", "Pambegua"]
-        _cat_meta = fetch_all("SELECT DISTINCT item_service FROM requisitions ORDER BY item_service")
-        all_req_cats = [r["item_service"] for r in _cat_meta] or ["Parts", "Diesel", "Consumables", "Services", "Other"]
-        all_req_statuses = ["Paid", "Part-paid", "Outstanding"]
-
-        f1, f2, f3 = st.columns([2, 2, 1.5])
-        with f1:
-            sel_sites = st.multiselect("Sites", options=all_req_sites, default=all_req_sites, key="req_sites")
-        with f2:
-            sel_cats = st.multiselect("Categories (Item / Service)", options=all_req_cats, default=all_req_cats, key="req_cats")
-        with f3:
-            sel_statuses = st.multiselect("Payment Status", options=all_req_statuses, default=all_req_statuses, key="req_statuses")
-
-        if not sel_sites or not sel_cats or not sel_statuses:
-            st.warning("Select at least one Site, Category, and Payment Status to display requisition analytics.")
-        else:
-            p_req = params.copy()
-            p_req["sites"] = tuple(sel_sites)
-            p_req["cats"] = tuple(sel_cats)
-            p_req["statuses"] = tuple(sel_statuses)
-
-            filter_sql = "req.site IN %(sites)s AND req.item_service IN %(cats)s AND req.status IN %(statuses)s"
-
-            cur_req_agg = fetch_one(f"""
-                SELECT
-                    COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
-                    COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
-                    COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
-                    COALESCE(SUM(req.wht_ngn), 0)             AS total_wht,
-                    COUNT(DISTINCT req.req_no)                AS unique_reqs,
-                    COUNT(*)                                  AS line_items
-                FROM requisitions req
-                WHERE {cur_r_wh} AND {filter_sql}
-            """, p_req) or {}
-
-            prv_req_agg = fetch_one(f"""
-                SELECT
-                    COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
-                    COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
-                    COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
-                    COALESCE(SUM(req.wht_ngn), 0)             AS total_wht,
-                    COUNT(DISTINCT req.req_no)                AS unique_reqs,
-                    COUNT(*)                                  AS line_items
-                FROM requisitions req
-                WHERE {prv_r_wh} AND {filter_sql}
-            """, p_req) or {}
-
-            cur_tot = float(cur_req_agg.get("total_approved") or 0)
-            prv_tot = float(prv_req_agg.get("total_approved") or 0) if view_mode != "YTD" else None
-            cur_paid = float(cur_req_agg.get("total_paid") or 0)
-            prv_paid = float(prv_req_agg.get("total_paid") or 0) if view_mode != "YTD" else None
-            cur_out = float(cur_req_agg.get("total_outstanding") or 0)
-            prv_out = float(prv_req_agg.get("total_outstanding") or 0) if view_mode != "YTD" else None
-
-            cur_prate = (cur_paid / cur_tot * 100) if cur_tot > 0 else 0.0
-            prv_prate = ((prv_paid / prv_tot * 100) if (prv_tot and prv_tot > 0) else None) if view_mode != "YTD" else None
-
-            # KPI Row
-            rk1, rk2, rk3, rk4 = st.columns(4)
-            kpi(rk1, "Total Approved (incl. VAT)", cur_tot, "", prv_tot, prefix="₦")
-            kpi(rk2, "Total Paid", cur_paid, "", prv_paid, prefix="₦")
-            kpi(rk3, "Total Outstanding", cur_out, "", prv_out, prefix="₦")
-            kpi(
-                rk4,
-                f"Payment Rate ({int(cur_req_agg.get('unique_reqs') or 0):,} Unique Reqs)",
-                cur_prate,
-                "%",
-                prv_prate,
+        if not has_req_new_cols:
+            st.warning(
+                "New template columns (`entity`, `project`, `coa_account`, `paid_from`, `payables_line_id`) "
+                "are not yet present in the database. Run `python db_setup.py` and re-upload the workbook "
+                "to unlock Entity & COA analytics."
             )
 
-            # Row 1: Spend by Site & Spend by Category
-            df_by_site = pd.DataFrame(fetch_all(f"""
-                SELECT
-                    req.site,
-                    SUM(req.amount_incl_vat_ngn) AS total_approved,
-                    SUM(req.amount_paid_ngn)     AS total_paid,
-                    SUM(req.outstanding_ngn)     AS total_outstanding,
-                    COUNT(DISTINCT req.req_no)   AS unique_reqs
-                FROM requisitions req
-                WHERE {cur_r_wh} AND {filter_sql}
-                GROUP BY req.site
-                ORDER BY total_approved DESC
-            """, p_req))
+        # Column SQL expressions (graceful fallback if DB not migrated yet)
+        ent_expr = "req.entity" if has_req_new_cols else "'MEL'"
+        proj_expr = "req.project" if has_req_new_cols else "''"
+        coa_expr = "req.coa_account" if has_req_new_cols else "''"
+        paid_from_expr = "req.paid_from" if has_req_new_cols else "''"
+        pay_id_expr = "req.payables_line_id" if has_req_new_cols else "''"
 
-            df_by_cat = pd.DataFrame(fetch_all(f"""
-                SELECT
-                    req.item_service AS category,
-                    SUM(req.amount_incl_vat_ngn) AS total_approved,
-                    SUM(req.amount_paid_ngn)     AS total_paid,
-                    SUM(req.outstanding_ngn)     AS total_outstanding,
-                    COUNT(DISTINCT req.req_no)   AS unique_reqs
-                FROM requisitions req
-                WHERE {cur_r_wh} AND {filter_sql}
-                GROUP BY req.item_service
-                ORDER BY total_approved DESC
-            """, p_req))
+        # Available filter values & date bounds from DB
+        _ent_meta = fetch_all(f"SELECT DISTINCT {ent_expr} AS entity FROM requisitions req ORDER BY 1") if has_req_new_cols else [{"entity": "MEL"}]
+        all_req_entities = [r["entity"] for r in _ent_meta if r.get("entity")]
+        _req_meta = fetch_all("SELECT DISTINCT site FROM requisitions ORDER BY site")
+        all_req_sites = [r["site"] for r in _req_meta if r.get("site")]
+        _cat_meta = fetch_all("SELECT DISTINCT item_service FROM requisitions ORDER BY item_service")
+        all_req_cats = [r["item_service"] for r in _cat_meta if r.get("item_service")]
+        _status_meta = fetch_all("SELECT DISTINCT status FROM requisitions ORDER BY status")
+        all_req_statuses = [r["status"] for r in _status_meta if r.get("status")] or ["Paid", "Part-paid", "Outstanding"]
+        _date_bounds = fetch_one("SELECT MIN(date_approved) AS min_d, MAX(date_approved) AS max_d FROM requisitions") or {}
+        req_db_min = _date_bounds.get("min_d") or date(2025, 1, 1)
+        req_db_max = _date_bounds.get("max_d") or date.today()
 
-            rc1, rc2 = st.columns(2)
-            with rc1:
-                st.markdown('<div style="color:#94a3b8;font-size:12px;font-weight:600;margin-bottom:6px;">Spend by Site — Paid vs. Outstanding (₦)</div>', unsafe_allow_html=True)
-                if not df_by_site.empty:
-                    fig_rsite = go.Figure(data=[
-                        go.Bar(
-                            name="Paid",
-                            x=df_by_site["site"],
-                            y=df_by_site["total_paid"].astype(float),
-                            marker_color=GREEN,
-                            hovertemplate="<b>%{x}</b><br>Paid: ₦%{y:,.0f}<extra></extra>",
-                        ),
-                        go.Bar(
-                            name="Outstanding",
-                            x=df_by_site["site"],
-                            y=df_by_site["total_outstanding"].astype(float),
-                            marker_color=BRAND,
-                            hovertemplate="<b>%{x}</b><br>Outstanding: ₦%{y:,.0f}<extra></extra>",
-                        ),
-                    ])
-                    fig_rsite.update_layout(**LAY, barmode="stack", height=320, yaxis_title="Amount (₦)", yaxis_tickformat=",.0f")
-                    st.plotly_chart(fig_rsite, use_container_width=True)
-                else:
-                    st.markdown('<div class="no-data">No requisition data for the selected filters.</div>', unsafe_allow_html=True)
+        # Filter Row 1: Entity, Site, Item / Service, Payment Status (empty = All)
+        f1, f2, f3, f4 = st.columns([1.4, 1.8, 1.8, 1.2])
+        with f1:
+            sel_entities = st.multiselect(
+                "Entities",
+                options=all_req_entities,
+                default=[],
+                placeholder=f"All Entities ({len(all_req_entities)})",
+                help="Leave empty to include all entities.",
+                key="req_entities",
+                disabled=not has_req_new_cols,
+            )
+        with f2:
+            sel_sites = st.multiselect(
+                "Sites",
+                options=all_req_sites,
+                default=[],
+                placeholder=f"All Sites ({len(all_req_sites)})",
+                help="Leave empty to include all sites.",
+                key="req_sites",
+            )
+        with f3:
+            sel_cats = st.multiselect(
+                "Item / Service Groups",
+                options=all_req_cats,
+                default=[],
+                placeholder=f"All Groups ({len(all_req_cats)})",
+                help="Leave empty to include all item/service groups.",
+                key="req_cats",
+            )
+        with f4:
+            sel_statuses = st.multiselect(
+                "Payment Status",
+                options=all_req_statuses,
+                default=[],
+                placeholder="All Statuses",
+                help="Leave empty to include all statuses.",
+                key="req_statuses",
+            )
 
-            with rc2:
-                st.markdown('<div style="color:#94a3b8;font-size:12px;font-weight:600;margin-bottom:6px;">Spend by Item / Service Category (₦)</div>', unsafe_allow_html=True)
-                if not df_by_cat.empty:
-                    cat_colors = {
-                        "Services": BLUE,
-                        "Diesel": AMBER,
-                        "Other": PURPLE,
-                        "Parts": BRAND,
-                        "Consumables": TEAL,
-                    }
-                    fig_rcat = go.Figure(data=[
-                        go.Pie(
-                            labels=df_by_cat["category"],
-                            values=df_by_cat["total_approved"].astype(float),
-                            hole=0.48,
-                            marker=dict(colors=[cat_colors.get(c, "#64748b") for c in df_by_cat["category"]]),
-                            textinfo="label+percent",
-                            hovertemplate="<b>%{label}</b><br>₦%{value:,.0f} (%{percent})<extra></extra>",
-                        )
-                    ])
-                    fig_rcat.update_layout(**LAY, height=320, showlegend=True)
-                    st.plotly_chart(fig_rcat, use_container_width=True)
-                else:
-                    st.markdown('<div class="no-data">No category data for the selected filters.</div>', unsafe_allow_html=True)
+        # Filter Row 2: Measure, Top N, Date Scope (sync with top controls or 2025+ / Custom)
+        c_m, c_n, c_scope = st.columns([1.5, 0.9, 2.6])
+        with c_m:
+            measure_label = st.selectbox(
+                "Ranking Measure",
+                options=["Amount incl. VAT", "Amount Paid", "Outstanding"],
+                index=0,
+                key="req_measure",
+            )
+        with c_n:
+            top_n = st.selectbox(
+                "Top N",
+                options=[5, 10, 15, 20],
+                index=1,
+                key="req_top_n",
+            )
+        with c_scope:
+            date_scope = st.radio(
+                "Date Window",
+                options=["Follow top period", "All data (2025+)", "Custom dates"],
+                index=0,
+                horizontal=True,
+                key="req_date_scope",
+            )
 
-            # Row 2: Weekly Spend Trend (YTD)
-            st.markdown(f'<div class="sec-hdr">Weekly Requisition Spend Trend — {selected_ws.year} (₦)</div>', unsafe_allow_html=True)
-            df_req_trend = pd.DataFrame(fetch_all(f"""
-                SELECT
-                    req.week_start_date,
-                    req.item_service AS category,
-                    SUM(req.amount_incl_vat_ngn) AS amount
-                FROM requisitions req
-                WHERE req.date_approved >= DATE_TRUNC('year', %(ws)s::date)
-                  AND req.date_approved <= (DATE_TRUNC('year', %(ws)s::date) + INTERVAL '1 year - 1 day')::date
-                  AND {filter_sql}
-                GROUP BY req.week_start_date, req.item_service
-                ORDER BY req.week_start_date
-            """, p_req))
+        measure_col_map = {
+            "Amount incl. VAT": "amount_incl_vat_ngn",
+            "Amount Paid": "amount_paid_ngn",
+            "Outstanding": "outstanding_ngn",
+        }
+        measure_col = measure_col_map[measure_label]
 
-            if not df_req_trend.empty:
-                cat_colors = {
-                    "Services": BLUE,
-                    "Diesel": AMBER,
-                    "Other": PURPLE,
-                    "Parts": BRAND,
-                    "Consumables": TEAL,
-                }
-                fig_rtrend = go.Figure()
-                for cat in sorted(df_req_trend["category"].unique()):
-                    sub = df_req_trend[df_req_trend["category"] == cat]
-                    fig_rtrend.add_bar(
-                        x=sub["week_start_date"],
-                        y=sub["amount"].astype(float),
-                        name=cat,
-                        marker_color=cat_colors.get(cat, "#64748b"),
-                        hovertemplate=f"<b>{cat}</b><br>Week of %{{x}}<br>₦%{{y:,.0f}}<extra></extra>",
+        # Resolve date conditions for Requisitions tab
+        p_req = params.copy()
+        if date_scope == "Follow top period":
+            req_cur_wh = cur_r_wh
+            req_prv_wh = prv_r_wh
+            eff_start = params.get("req_start")
+            eff_end = params.get("req_end")
+            cmp_start = params.get("req_prev_start")
+            cmp_end = params.get("req_prev_end")
+            show_delta = view_mode != "YTD" and cmp_start is not None
+        elif date_scope == "All data (2025+)":
+            p_req["req_start"] = req_db_min
+            p_req["req_end"] = req_db_max
+            req_cur_wh = "req.date_approved BETWEEN %(req_start)s AND %(req_end)s"
+            req_prv_wh = "1=0"
+            eff_start, eff_end = req_db_min, req_db_max
+            cmp_start, cmp_end = None, None
+            show_delta = False
+        else:
+            cd1, cd2 = st.columns(2)
+            with cd1:
+                custom_from = st.date_input(
+                    "Custom from",
+                    value=max(req_db_min, date(selected_ws.year, 1, 1)),
+                    min_value=date(2020, 1, 1),
+                    max_value=max(req_db_max, date.today()),
+                    key="req_custom_from",
+                )
+            with cd2:
+                custom_to = st.date_input(
+                    "Custom to",
+                    value=req_db_max,
+                    min_value=date(2020, 1, 1),
+                    max_value=max(req_db_max, date.today()),
+                    key="req_custom_to",
+                )
+            if custom_from > custom_to:
+                custom_from, custom_to = custom_to, custom_from
+            p_req["req_start"] = custom_from
+            p_req["req_end"] = custom_to
+            span_days = (custom_to - custom_from).days + 1
+            p_req["req_prev_end"] = custom_from - timedelta(days=1)
+            p_req["req_prev_start"] = p_req["req_prev_end"] - timedelta(days=span_days - 1)
+            req_cur_wh = "req.date_approved BETWEEN %(req_start)s AND %(req_end)s"
+            req_prv_wh = "req.date_approved BETWEEN %(req_prev_start)s AND %(req_prev_end)s"
+            eff_start, eff_end = custom_from, custom_to
+            cmp_start, cmp_end = p_req["req_prev_start"], p_req["req_prev_end"]
+            show_delta = True
+
+        # Dynamic attribute filter SQL (empty selection = All)
+        filter_clauses = ["1=1"]
+        if sel_entities and has_req_new_cols:
+            p_req["entities"] = tuple(sel_entities)
+            filter_clauses.append("req.entity IN %(entities)s")
+        if sel_sites:
+            p_req["sites"] = tuple(sel_sites)
+            filter_clauses.append("req.site IN %(sites)s")
+        if sel_cats:
+            p_req["cats"] = tuple(sel_cats)
+            filter_clauses.append("req.item_service IN %(cats)s")
+        if sel_statuses:
+            p_req["statuses"] = tuple(sel_statuses)
+            filter_clauses.append("req.status IN %(statuses)s")
+        filter_sql = " AND ".join(filter_clauses)
+
+        # Active filter summary strip (mirrors Excel Dashboard header)
+        ent_lbl = ", ".join(sel_entities[:3]) + (f" +{len(sel_entities)-3}" if len(sel_entities) > 3 else "") if sel_entities else "All"
+        site_lbl = ", ".join(sel_sites[:3]) + (f" +{len(sel_sites)-3}" if len(sel_sites) > 3 else "") if sel_sites else "All"
+        cat_lbl = ", ".join(sel_cats[:2]) + (f" +{len(sel_cats)-2}" if len(sel_cats) > 2 else "") if sel_cats else "All"
+        cmp_lbl = f"Compared with {cmp_start.strftime('%d/%m/%Y')} to {cmp_end.strftime('%d/%m/%Y')}" if (show_delta and cmp_start and cmp_end) else "No comparison period"
+        st.markdown(
+            f'<div style="background:#161824;border:1px solid #252836;border-radius:6px;padding:8px 14px;'
+            f'font-size:12px;color:#94a3b8;margin:6px 0 14px 0;">'
+            f'<b style="color:#e2e8f0;">Showing {eff_start.strftime("%d/%m/%Y")} to {eff_end.strftime("%d/%m/%Y")}</b>'
+            f' &nbsp;|&nbsp; {cmp_lbl}'
+            f' &nbsp;|&nbsp; Entity: <b style="color:#e2e8f0;">{html.escape(ent_lbl)}</b>'
+            f' &nbsp;|&nbsp; Site: <b style="color:#e2e8f0;">{html.escape(site_lbl)}</b>'
+            f' &nbsp;|&nbsp; Item / Service: <b style="color:#e2e8f0;">{html.escape(cat_lbl)}</b>'
+            f' &nbsp;|&nbsp; Measure: <b style="color:#fbbf24;">{html.escape(measure_label)}</b>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        # ── Executive KPI Row ────────────────────────────────────────────────
+        cur_req_agg = fetch_one(f"""
+            SELECT
+                COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
+                COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
+                COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
+                COALESCE(SUM(req.wht_ngn), 0)             AS total_wht,
+                COUNT(DISTINCT req.req_no)                AS unique_reqs,
+                COUNT(*)                                  AS line_items
+            FROM requisitions req
+            WHERE {req_cur_wh} AND {filter_sql}
+        """, p_req) or {}
+
+        prv_req_agg = fetch_one(f"""
+            SELECT
+                COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
+                COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
+                COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
+                COALESCE(SUM(req.wht_ngn), 0)             AS total_wht,
+                COUNT(DISTINCT req.req_no)                AS unique_reqs,
+                COUNT(*)                                  AS line_items
+            FROM requisitions req
+            WHERE {req_prv_wh} AND {filter_sql}
+        """, p_req) or {}
+
+        cur_tot = float(cur_req_agg.get("total_approved") or 0)
+        prv_tot = float(prv_req_agg.get("total_approved") or 0) if show_delta else None
+        cur_paid = float(cur_req_agg.get("total_paid") or 0)
+        prv_paid = float(prv_req_agg.get("total_paid") or 0) if show_delta else None
+        cur_out = float(cur_req_agg.get("total_outstanding") or 0)
+        prv_out = float(prv_req_agg.get("total_outstanding") or 0) if show_delta else None
+        cur_wht = float(cur_req_agg.get("total_wht") or 0)
+        cur_ureqs = int(cur_req_agg.get("unique_reqs") or 0)
+        prv_ureqs = int(prv_req_agg.get("unique_reqs") or 0) if show_delta else None
+        cur_lines = int(cur_req_agg.get("line_items") or 0)
+
+        cur_prate = (cur_paid / cur_tot * 100) if cur_tot > 0 else 0.0
+        cur_unpaid_pct = (cur_out / cur_tot * 100) if cur_tot > 0 else 0.0
+        cur_avg_req = (cur_tot / cur_ureqs) if cur_ureqs > 0 else 0.0
+
+        rk1, rk2, rk3, rk4, rk5 = st.columns(5)
+        kpi(rk1, f"Amount incl. VAT ({cur_lines:,} lines)", cur_tot, "", prv_tot, prefix="₦")
+        kpi(rk2, f"Amount Paid ({cur_prate:.1f}% paid)", cur_paid, "", prv_paid, prefix="₦")
+        kpi(rk3, f"Outstanding ({cur_unpaid_pct:.1f}% unpaid)", cur_out, "", prv_out, prefix="₦")
+        kpi(rk4, "Unique Requisitions", cur_ureqs, "reqs", prv_ureqs, prefix="")
+        kpi(rk5, f"Avg / Req (WHT ₦{cur_wht/1e6:,.1f}m)", cur_avg_req, "", None, prefix="₦")
+
+        # ── Section 1: Top N Rankings (Entities, Item/Service Groups, Sites) ──
+        st.markdown(
+            f'<div class="sec-hdr">Top {top_n} Breakdown — Entities, Item / Service Groups & Sites ({html.escape(measure_label)})</div>',
+            unsafe_allow_html=True,
+        )
+
+        df_top_ent = pd.DataFrame(fetch_all(f"""
+            SELECT
+                {ent_expr} AS name,
+                COALESCE(SUM(req.{measure_col}), 0) AS val,
+                COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
+                COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
+                COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
+                COUNT(DISTINCT req.req_no)                AS unique_reqs
+            FROM requisitions req
+            WHERE {req_cur_wh} AND {filter_sql}
+            GROUP BY 1
+            ORDER BY val DESC
+        """, p_req))
+
+        df_top_cat = pd.DataFrame(fetch_all(f"""
+            SELECT
+                req.item_service AS name,
+                COALESCE(SUM(req.{measure_col}), 0) AS val,
+                COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
+                COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
+                COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
+                COUNT(DISTINCT req.req_no)                AS unique_reqs
+            FROM requisitions req
+            WHERE {req_cur_wh} AND {filter_sql}
+            GROUP BY req.item_service
+            ORDER BY val DESC
+        """, p_req))
+
+        df_top_site = pd.DataFrame(fetch_all(f"""
+            SELECT
+                req.site AS name,
+                COALESCE(SUM(req.{measure_col}), 0) AS val,
+                COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS total_approved,
+                COALESCE(SUM(req.amount_paid_ngn), 0)     AS total_paid,
+                COALESCE(SUM(req.outstanding_ngn), 0)     AS total_outstanding,
+                COUNT(DISTINCT req.req_no)                AS unique_reqs
+            FROM requisitions req
+            WHERE {req_cur_wh} AND {filter_sql}
+            GROUP BY req.site
+            ORDER BY val DESC
+        """, p_req))
+
+        measure_total = float(df_top_ent["val"].astype(float).sum()) if not df_top_ent.empty else 0.0
+
+        def _render_rank_table(col_obj, title, df_rank, name_hdr):
+            with col_obj:
+                st.markdown(f'<div style="color:#94a3b8;font-size:12px;font-weight:700;margin-bottom:6px;">{title}</div>', unsafe_allow_html=True)
+                if df_rank.empty or measure_total == 0:
+                    st.markdown('<div class="no-data">No data for selected filters.</div>', unsafe_allow_html=True)
+                    return
+                sub_df = df_rank.head(top_n)
+                rows_html = []
+                for idx_r, (_, row) in enumerate(sub_df.iterrows(), 1):
+                    v = float(row["val"] or 0)
+                    share = (v / measure_total * 100) if measure_total else 0.0
+                    bg = "#1a1d27" if idx_r % 2 == 1 else "#161824"
+                    rows_html.append(
+                        f'<tr style="background:{bg};">'
+                        f'<td style="padding:7px 8px;color:#64748b;font-weight:700;width:30px;">{idx_r}</td>'
+                        f'<td style="padding:7px 8px;color:#f1f5f9;font-weight:600;">{html.escape(str(row["name"]))}</td>'
+                        f'<td style="padding:7px 8px;text-align:right;color:#e2e8f0;font-variant-numeric:tabular-nums;white-space:nowrap;">₦{v:,.0f}</td>'
+                        f'<td style="padding:7px 8px;text-align:right;color:#60a5fa;font-weight:600;white-space:nowrap;">{share:.1f}%</td>'
+                        f'</tr>'
                     )
-                vline(fig_rtrend, "week_start_date", df_req_trend)
-                fig_rtrend.update_layout(**LAY, barmode="stack", height=340, xaxis_title="Week", yaxis_title="Approved Spend (₦)", yaxis_tickformat=",.0f")
-                st.plotly_chart(fig_rtrend, use_container_width=True)
-            else:
-                st.markdown('<div class="no-data">No weekly trend data available for this year.</div>', unsafe_allow_html=True)
-
-            # Row 3: Top 10 Largest Requisitions (Selected Period)
-            st.markdown('<div class="sec-hdr">🏆 Top 10 Largest Requisitions (Selected Period)</div>', unsafe_allow_html=True)
-            df_top10 = pd.DataFrame(fetch_all(f"""
-                SELECT
-                    req.req_no,
-                    req.date_approved,
-                    req.site,
-                    req.item_service AS category,
-                    req.raised_by,
-                    req.description,
-                    req.amount_incl_vat_ngn AS amount,
-                    req.outstanding_ngn AS outstanding,
-                    req.status
-                FROM requisitions req
-                WHERE {cur_r_wh} AND {filter_sql}
-                ORDER BY req.amount_incl_vat_ngn DESC
-                LIMIT 10
-            """, p_req))
-
-            if not df_top10.empty:
-                top_rows_html = "".join([
-                    f'<tr style="background:{"#1a1d27" if i % 2 == 0 else "#161824"};">'
-                    f'<td style="padding:8px 10px;font-weight:600;color:#60a5fa;white-space:nowrap;">{r["req_no"]}</td>'
-                    f'<td style="padding:8px 10px;color:#94a3b8;white-space:nowrap;">{r["date_approved"]}</td>'
-                    f'<td style="padding:8px 10px;font-weight:600;color:#f1f5f9;">{r["site"]}</td>'
-                    f'<td style="padding:8px 10px;color:#fbbf24;">{r["category"]}</td>'
-                    f'<td style="padding:8px 10px;color:#cbd5e1;">{r["description"]}</td>'
-                    f'<td style="padding:8px 10px;text-align:right;font-weight:700;color:#f1f5f9;white-space:nowrap;">₦{float(r["amount"]):,.0f}</td>'
-                    f'<td style="padding:8px 10px;text-align:right;color:{"#f87171" if float(r["outstanding"]) > 0 else "#34d399"};white-space:nowrap;">₦{float(r["outstanding"]):,.0f}</td>'
-                    f'<td style="padding:8px 10px;text-align:center;color:{"#34d399" if r["status"] == "Paid" else ("#fbbf24" if r["status"] == "Part-paid" else "#f87171")};font-weight:600;">{r["status"]}</td></tr>'
-                    for i, (_, r) in enumerate(df_top10.iterrows())
-                ])
                 st.markdown(f"""
-                    <div style="overflow-x:auto;border-radius:10px;border:1px solid #2a2d3a;margin-top:6px;">
+                    <div style="overflow-x:auto;border-radius:8px;border:1px solid #2a2d3a;">
                       <table style="width:100%;border-collapse:collapse;font-size:12px;font-family:Inter,sans-serif;">
                         <thead>
                           <tr style="background:#252836;">
-                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Req No.</th>
-                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Approved</th>
-                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Site</th>
-                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Category</th>
-                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Description</th>
-                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Amount (₦)</th>
-                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Outstanding</th>
-                            <th style="padding:9px 10px;text-align:center;color:#64748b;font-size:10px;text-transform:uppercase;">Status</th>
+                            <th style="padding:8px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">#</th>
+                            <th style="padding:8px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">{name_hdr}</th>
+                            <th style="padding:8px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Value (₦)</th>
+                            <th style="padding:8px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Share</th>
                           </tr>
                         </thead>
-                        <tbody>{top_rows_html}</tbody>
+                        <tbody>{"".join(rows_html)}</tbody>
+                      </table>
+                    </div>
+                """, unsafe_allow_html=True)
+
+        t1, t2, t3 = st.columns(3)
+        _render_rank_table(t1, f"🏢 Top {top_n} Entities", df_top_ent, "Entity")
+        _render_rank_table(t2, f"🗂️ Top {top_n} Item / Service Groups", df_top_cat, "Item / Service")
+        _render_rank_table(t3, f"📍 Top {top_n} Sites", df_top_site, "Site")
+
+        st.markdown("<div style='margin-top:16px;'></div>", unsafe_allow_html=True)
+
+        # Charts Row: Top N Sites (Paid vs Outstanding) + Top N Categories Horizontal Bar
+        rc1, rc2 = st.columns(2)
+        with rc1:
+            st.markdown(f'<div style="color:#94a3b8;font-size:12px;font-weight:600;margin-bottom:6px;">Top {top_n} Sites — Paid vs. Outstanding (₦)</div>', unsafe_allow_html=True)
+            if not df_top_site.empty:
+                df_site_plot = df_top_site.head(top_n)
+                fig_rsite = go.Figure(data=[
+                    go.Bar(
+                        name="Paid",
+                        x=df_site_plot["name"],
+                        y=df_site_plot["total_paid"].astype(float),
+                        marker_color=GREEN,
+                        hovertemplate="<b>%{x}</b><br>Paid: ₦%{y:,.0f}<extra></extra>",
+                    ),
+                    go.Bar(
+                        name="Outstanding",
+                        x=df_site_plot["name"],
+                        y=df_site_plot["total_outstanding"].astype(float),
+                        marker_color=BRAND,
+                        hovertemplate="<b>%{x}</b><br>Outstanding: ₦%{y:,.0f}<extra></extra>",
+                    ),
+                ])
+                fig_rsite.update_layout(**LAY, barmode="stack", height=340, yaxis_title="Amount (₦)", yaxis_tickformat=",.0f")
+                st.plotly_chart(fig_rsite, use_container_width=True)
+            else:
+                st.markdown('<div class="no-data">No site data for the selected filters.</div>', unsafe_allow_html=True)
+
+        with rc2:
+            st.markdown(f'<div style="color:#94a3b8;font-size:12px;font-weight:600;margin-bottom:6px;">Top {top_n} Item / Service Groups — {html.escape(measure_label)} (₦)</div>', unsafe_allow_html=True)
+            if not df_top_cat.empty:
+                df_cat_plot = df_top_cat.head(top_n).iloc[::-1]
+                fig_rcat = go.Figure(data=[
+                    go.Bar(
+                        orientation="h",
+                        y=df_cat_plot["name"],
+                        x=df_cat_plot["val"].astype(float),
+                        marker_color=BLUE,
+                        hovertemplate="<b>%{y}</b><br>₦%{x:,.0f}<extra></extra>",
+                    )
+                ])
+                fig_rcat.update_layout(**LAY, height=340, xaxis_title=f"{measure_label} (₦)", xaxis_tickformat=",.0f")
+                st.plotly_chart(fig_rcat, use_container_width=True)
+            else:
+                st.markdown('<div class="no-data">No item/service data for the selected filters.</div>', unsafe_allow_html=True)
+
+        # ── Section 2: Template Weekly Compilation Tables ────────────────────
+        # Mirrors Weekly – Sites, Weekly – Top 10 (with Largest Entity), Weekly – By Entity, Weekly – By Item
+        st.markdown('<div class="sec-hdr">Period Compilation — Operating Sites, Entities & Top Item Groups</div>', unsafe_allow_html=True)
+
+        comp_tab_sites, comp_tab_top10, comp_tab_ent, comp_tab_item = st.tabs([
+            "⛏️ Operating Sites (Period vs. Prior)",
+            f"🏆 Top {top_n} Item Groups (with Largest Entity)",
+            "🏢 By Entity (Period vs. Prior)",
+            "🗂️ By Item / Service (Period vs. Prior)",
+        ])
+
+        def _render_period_comparison(df_cmp, label_hdr, include_total=True):
+            if df_cmp.empty:
+                st.markdown('<div class="no-data">No data for the selected period.</div>', unsafe_allow_html=True)
+                return
+            rows_html = []
+            tot_c = tot_p = tot_o = 0.0
+            for idx_r, (_, r) in enumerate(df_cmp.iterrows()):
+                cv = float(r["cur_val"] or 0)
+                pv = float(r["prv_val"] or 0)
+                ov = float(r["cur_out"] or 0)
+                diff = cv - pv
+                pct_str = f"{(diff / pv * 100):+.1f}%" if (show_delta and pv > 0) else ("—" if not show_delta else "New")
+                diff_str = f"{'+' if diff >= 0 else '-'}₦{abs(diff):,.0f}" if show_delta else "—"
+                diff_col = "#f87171" if (show_delta and diff > 0) else ("#34d399" if (show_delta and diff < 0) else "#64748b")
+                tot_c += cv; tot_p += pv; tot_o += ov
+                bg = "#1a1d27" if idx_r % 2 == 0 else "#161824"
+                rows_html.append(
+                    f'<tr style="background:{bg};">'
+                    f'<td style="padding:8px 10px;color:#f1f5f9;font-weight:600;">{html.escape(str(r["label"]))}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;color:#f1f5f9;font-weight:700;white-space:nowrap;">₦{cv:,.0f}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;color:#94a3b8;white-space:nowrap;">{"₦{:,.0f}".format(pv) if show_delta else "—"}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;color:{diff_col};font-weight:600;white-space:nowrap;">{diff_str}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;color:{diff_col};font-weight:600;white-space:nowrap;">{pct_str}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;color:{"#f87171" if ov > 0 else "#34d399"};white-space:nowrap;">₦{ov:,.0f}</td>'
+                    f'</tr>'
+                )
+            if include_total:
+                tdiff = tot_c - tot_p
+                tpct = f"{(tdiff / tot_p * 100):+.1f}%" if (show_delta and tot_p > 0) else "—"
+                tdiff_str = f"{'+' if tdiff >= 0 else '-'}₦{abs(tdiff):,.0f}" if show_delta else "—"
+                rows_html.append(
+                    f'<tr style="background:#252836;border-top:2px solid #334155;">'
+                    f'<td style="padding:9px 10px;color:#f1f5f9;font-weight:800;">Total</td>'
+                    f'<td style="padding:9px 10px;text-align:right;color:#f1f5f9;font-weight:800;white-space:nowrap;">₦{tot_c:,.0f}</td>'
+                    f'<td style="padding:9px 10px;text-align:right;color:#cbd5e1;font-weight:700;white-space:nowrap;">{"₦{:,.0f}".format(tot_p) if show_delta else "—"}</td>'
+                    f'<td style="padding:9px 10px;text-align:right;color:#fbbf24;font-weight:800;white-space:nowrap;">{tdiff_str}</td>'
+                    f'<td style="padding:9px 10px;text-align:right;color:#fbbf24;font-weight:800;white-space:nowrap;">{tpct}</td>'
+                    f'<td style="padding:9px 10px;text-align:right;color:#f87171;font-weight:800;white-space:nowrap;">₦{tot_o:,.0f}</td>'
+                    f'</tr>'
+                )
+            st.markdown(f"""
+                <div style="overflow-x:auto;border-radius:8px;border:1px solid #2a2d3a;margin-top:6px;">
+                  <table style="width:100%;border-collapse:collapse;font-size:12px;font-family:Inter,sans-serif;">
+                    <thead>
+                      <tr style="background:#252836;">
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">{label_hdr}</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Current Period (₦)</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Previous Period (₦)</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Change (₦)</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Change %</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Outstanding (₦)</th>
+                      </tr>
+                    </thead>
+                    <tbody>{"".join(rows_html)}</tbody>
+                  </table>
+                </div>
+            """, unsafe_allow_html=True)
+
+        with comp_tab_sites:
+            _ops_sites = ("TRCM", "IFCM", "AOCM", "Dekina-Coal", "Dekina", "Pambegua")
+            p_ops = p_req.copy()
+            p_ops["ops_sites"] = _ops_sites
+            df_ops_cmp = pd.DataFrame(fetch_all(f"""
+                SELECT
+                    req.site AS label,
+                    COALESCE(SUM(req.amount_incl_vat_ngn) FILTER (WHERE {req_cur_wh}), 0) AS cur_val,
+                    COALESCE(SUM(req.amount_incl_vat_ngn) FILTER (WHERE {req_prv_wh}), 0) AS prv_val,
+                    COALESCE(SUM(req.outstanding_ngn) FILTER (WHERE {req_cur_wh}), 0)     AS cur_out
+                FROM requisitions req
+                WHERE ({req_cur_wh} OR {req_prv_wh})
+                  AND {filter_sql}
+                  AND req.site IN %(ops_sites)s
+                GROUP BY req.site
+                ORDER BY cur_val DESC, prv_val DESC
+            """, p_ops))
+            _render_period_comparison(df_ops_cmp, "Operating Site")
+
+        with comp_tab_top10:
+            df_top_item_ent = pd.DataFrame(fetch_all(f"""
+                WITH cat_totals AS (
+                    SELECT
+                        req.item_service,
+                        COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS cur_amt,
+                        COALESCE(SUM(req.outstanding_ngn), 0)     AS cur_out,
+                        COUNT(DISTINCT req.req_no)                AS unique_reqs
+                    FROM requisitions req
+                    WHERE {req_cur_wh} AND {filter_sql}
+                    GROUP BY req.item_service
+                ),
+                ent_rank AS (
+                    SELECT
+                        req.item_service,
+                        {ent_expr} AS entity,
+                        COALESCE(SUM(req.amount_incl_vat_ngn), 0) AS ent_amt,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY req.item_service
+                            ORDER BY SUM(req.amount_incl_vat_ngn) DESC
+                        ) AS rn
+                    FROM requisitions req
+                    WHERE {req_cur_wh} AND {filter_sql}
+                    GROUP BY req.item_service, 2
+                )
+                SELECT
+                    c.item_service,
+                    c.cur_amt,
+                    e.entity AS largest_entity,
+                    e.ent_amt AS largest_entity_amt,
+                    c.unique_reqs,
+                    c.cur_out
+                FROM cat_totals c
+                LEFT JOIN ent_rank e ON c.item_service = e.item_service AND e.rn = 1
+                ORDER BY c.cur_amt DESC
+                LIMIT {int(top_n)}
+            """, p_req))
+            if not df_top_item_ent.empty:
+                t10_rows = []
+                for idx_r, (_, r) in enumerate(df_top_item_ent.iterrows(), 1):
+                    amt = float(r["cur_amt"] or 0)
+                    pct = (amt / cur_tot * 100) if cur_tot > 0 else 0.0
+                    e_amt = float(r["largest_entity_amt"] or 0)
+                    out_v = float(r["cur_out"] or 0)
+                    bg = "#1a1d27" if idx_r % 2 == 1 else "#161824"
+                    t10_rows.append(
+                        f'<tr style="background:{bg};">'
+                        f'<td style="padding:8px 10px;color:#64748b;font-weight:700;">{idx_r}</td>'
+                        f'<td style="padding:8px 10px;color:#f1f5f9;font-weight:600;">{html.escape(str(r["item_service"]))}</td>'
+                        f'<td style="padding:8px 10px;text-align:right;color:#f1f5f9;font-weight:700;white-space:nowrap;">₦{amt:,.0f}</td>'
+                        f'<td style="padding:8px 10px;text-align:right;color:#60a5fa;font-weight:600;">{pct:.1f}%</td>'
+                        f'<td style="padding:8px 10px;color:#fbbf24;font-weight:600;">{html.escape(str(r["largest_entity"] or "—"))}</td>'
+                        f'<td style="padding:8px 10px;text-align:right;color:#cbd5e1;white-space:nowrap;">₦{e_amt:,.0f}</td>'
+                        f'<td style="padding:8px 10px;text-align:right;color:#94a3b8;">{int(r["unique_reqs"] or 0):,}</td>'
+                        f'<td style="padding:8px 10px;text-align:right;color:{"#f87171" if out_v > 0 else "#34d399"};white-space:nowrap;">₦{out_v:,.0f}</td>'
+                        f'</tr>'
+                    )
+                st.markdown(f"""
+                    <div style="overflow-x:auto;border-radius:8px;border:1px solid #2a2d3a;margin-top:6px;">
+                      <table style="width:100%;border-collapse:collapse;font-size:12px;font-family:Inter,sans-serif;">
+                        <thead>
+                          <tr style="background:#252836;">
+                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Rank</th>
+                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Item / Service</th>
+                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Period Spend (₦)</th>
+                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">% of Total</th>
+                            <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Largest Entity</th>
+                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Largest Entity (₦)</th>
+                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Unique Reqs</th>
+                            <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Outstanding (₦)</th>
+                          </tr>
+                        </thead>
+                        <tbody>{"".join(t10_rows)}</tbody>
                       </table>
                     </div>
                 """, unsafe_allow_html=True)
             else:
-                st.markdown('<div class="no-data">No requisitions found for this period.</div>', unsafe_allow_html=True)
+                st.markdown('<div class="no-data">No item group data for this period.</div>', unsafe_allow_html=True)
 
-            # Row 4: Searchable & Downloadable Requisition Register
-            st.markdown('<div class="sec-hdr">📋 Requisition Register (Selected Period)</div>', unsafe_allow_html=True)
-            df_reg = pd.DataFrame(fetch_all(f"""
+        with comp_tab_ent:
+            df_ent_cmp = pd.DataFrame(fetch_all(f"""
                 SELECT
-                    req.req_no AS "Req No.",
-                    req.date_approved AS "Date Approved",
-                    req.site AS "Site",
-                    req.item_service AS "Category",
-                    req.raised_by AS "Raised By",
-                    req.description AS "Description",
-                    req.amount_incl_vat_ngn AS "Amount incl. VAT (₦)",
-                    req.wht_ngn AS "WHT (₦)",
-                    req.amount_paid_ngn AS "Amount Paid (₦)",
-                    req.outstanding_ngn AS "Outstanding (₦)",
-                    req.status AS "Status"
+                    {ent_expr} AS label,
+                    COALESCE(SUM(req.amount_incl_vat_ngn) FILTER (WHERE {req_cur_wh}), 0) AS cur_val,
+                    COALESCE(SUM(req.amount_incl_vat_ngn) FILTER (WHERE {req_prv_wh}), 0) AS prv_val,
+                    COALESCE(SUM(req.outstanding_ngn) FILTER (WHERE {req_cur_wh}), 0)     AS cur_out
                 FROM requisitions req
-                WHERE {cur_r_wh} AND {filter_sql}
-                ORDER BY req.date_approved DESC, req.amount_incl_vat_ngn DESC
+                WHERE ({req_cur_wh} OR {req_prv_wh}) AND {filter_sql}
+                GROUP BY 1
+                ORDER BY cur_val DESC, prv_val DESC
             """, p_req))
+            _render_period_comparison(df_ent_cmp, "Entity")
 
-            if not df_reg.empty:
-                rq = st.text_input("🔍 Search requisitions (Req No., description, requester, site...)", placeholder="Type to filter...", key="req_search")
-                if rq:
-                    mask = df_reg.astype(str).apply(lambda row: rq.lower() in " ".join(row).lower(), axis=1)
-                    df_reg_f = df_reg[mask]
-                else:
-                    df_reg_f = df_reg
+        with comp_tab_item:
+            df_item_cmp = pd.DataFrame(fetch_all(f"""
+                SELECT
+                    req.item_service AS label,
+                    COALESCE(SUM(req.amount_incl_vat_ngn) FILTER (WHERE {req_cur_wh}), 0) AS cur_val,
+                    COALESCE(SUM(req.amount_incl_vat_ngn) FILTER (WHERE {req_prv_wh}), 0) AS prv_val,
+                    COALESCE(SUM(req.outstanding_ngn) FILTER (WHERE {req_cur_wh}), 0)     AS cur_out
+                FROM requisitions req
+                WHERE ({req_cur_wh} OR {req_prv_wh}) AND {filter_sql}
+                GROUP BY req.item_service
+                ORDER BY cur_val DESC, prv_val DESC
+            """, p_req))
+            _render_period_comparison(df_item_cmp, "Item / Service")
 
-                dl_col, info_col = st.columns([1, 4])
-                with dl_col:
-                    st.download_button(
-                        "📥 Download CSV",
-                        data=df_reg_f.to_csv(index=False),
-                        file_name=f"requisitions_{view_mode}_{selected_ws}.csv",
-                        mime="text/csv",
-                        key="dl_requisitions",
-                    )
-                with info_col:
-                    st.markdown(
-                        f'<div style="color:#94a3b8;font-size:12px;padding-top:8px;">'
-                        f'Showing {min(len(df_reg_f), 500):,} of {len(df_reg_f):,} matching records '
-                        f'(total in period: {len(df_reg):,})</div>',
-                        unsafe_allow_html=True,
-                    )
+        # ── Section 3: Monthly Trend & Weekly Spend Trend ────────────────────
+        if date_scope == "Follow top period":
+            trend_title_suffix = f"{selected_ws.year}"
+            trend_date_wh = (
+                "req.date_approved >= DATE_TRUNC('year', %(ws)s::date) "
+                "AND req.date_approved <= (DATE_TRUNC('year', %(ws)s::date) + INTERVAL '1 year - 1 day')::date"
+            )
+        else:
+            trend_title_suffix = f"{eff_start.strftime('%b %Y')} – {eff_end.strftime('%b %Y')}"
+            trend_date_wh = "req.date_approved BETWEEN %(req_start)s AND %(req_end)s"
 
-                st.dataframe(df_reg_f.head(500), use_container_width=True, hide_index=True)
+        st.markdown(f'<div class="sec-hdr">Monthly Requisition Trend — {trend_title_suffix} (₦)</div>', unsafe_allow_html=True)
+        df_monthly = pd.DataFrame(fetch_all(f"""
+            SELECT
+                DATE_TRUNC('month', req.date_approved)::date AS month_start,
+                COALESCE(SUM(req.amount_incl_vat_ngn), 0)    AS approved,
+                COALESCE(SUM(req.amount_paid_ngn), 0)        AS paid,
+                COALESCE(SUM(req.outstanding_ngn), 0)        AS outstanding,
+                COUNT(DISTINCT req.req_no)                   AS unique_reqs
+            FROM requisitions req
+            WHERE {trend_date_wh} AND {filter_sql}
+            GROUP BY 1
+            ORDER BY 1
+        """, p_req))
+
+        if not df_monthly.empty:
+            df_monthly["month_lbl"] = pd.to_datetime(df_monthly["month_start"]).dt.strftime("%b %Y")
+            fig_m = go.Figure(data=[
+                go.Bar(
+                    name="Amount Paid",
+                    x=df_monthly["month_lbl"],
+                    y=df_monthly["paid"].astype(float),
+                    marker_color=GREEN,
+                    hovertemplate="<b>%{x}</b><br>Paid: ₦%{y:,.0f}<extra></extra>",
+                ),
+                go.Bar(
+                    name="Outstanding",
+                    x=df_monthly["month_lbl"],
+                    y=df_monthly["outstanding"].astype(float),
+                    marker_color=BRAND,
+                    hovertemplate="<b>%{x}</b><br>Outstanding: ₦%{y:,.0f}<extra></extra>",
+                ),
+                go.Scatter(
+                    name="Amount incl. VAT",
+                    x=df_monthly["month_lbl"],
+                    y=df_monthly["approved"].astype(float),
+                    mode="lines+markers",
+                    line=dict(color=AMBER, width=2.5),
+                    hovertemplate="<b>%{x}</b><br>Approved: ₦%{y:,.0f}<extra></extra>",
+                ),
+            ])
+            fig_m.update_layout(**LAY, barmode="stack", height=340, xaxis_title="Month", yaxis_title="Amount (₦)", yaxis_tickformat=",.0f")
+            st.plotly_chart(fig_m, use_container_width=True)
+
+            with st.expander("View Monthly Trend Table"):
+                m_disp = df_monthly[["month_lbl", "approved", "paid", "outstanding", "unique_reqs"]].copy()
+                m_disp.columns = ["Month", "Amount incl. VAT (₦)", "Amount Paid (₦)", "Outstanding (₦)", "Unique Reqs"]
+                for col_n in ["Amount incl. VAT (₦)", "Amount Paid (₦)", "Outstanding (₦)"]:
+                    m_disp[col_n] = m_disp[col_n].astype(float)
+                totals_row = pd.DataFrame([{
+                    "Month": "Total",
+                    "Amount incl. VAT (₦)": m_disp["Amount incl. VAT (₦)"].sum(),
+                    "Amount Paid (₦)": m_disp["Amount Paid (₦)"].sum(),
+                    "Outstanding (₦)": m_disp["Outstanding (₦)"].sum(),
+                    "Unique Reqs": int(m_disp["Unique Reqs"].sum()),
+                }])
+                st.dataframe(pd.concat([m_disp, totals_row], ignore_index=True), use_container_width=True, hide_index=True)
+        else:
+            st.markdown('<div class="no-data">No monthly trend data available for this range.</div>', unsafe_allow_html=True)
+
+        # Weekly Spend Trend (top 8 categories + Other Categories grouped for readability across 23 COA groups)
+        st.markdown(f'<div class="sec-hdr">Weekly Requisition Spend Trend — {trend_title_suffix} (₦)</div>', unsafe_allow_html=True)
+        df_req_trend = pd.DataFrame(fetch_all(f"""
+            SELECT
+                req.week_start_date,
+                req.item_service AS category,
+                SUM(req.amount_incl_vat_ngn) AS amount
+            FROM requisitions req
+            WHERE {trend_date_wh} AND {filter_sql}
+            GROUP BY req.week_start_date, req.item_service
+            ORDER BY req.week_start_date
+        """, p_req))
+
+        if not df_req_trend.empty:
+            df_req_trend["amount"] = df_req_trend["amount"].astype(float)
+            top_trend_cats = (
+                df_req_trend.groupby("category")["amount"]
+                .sum()
+                .sort_values(ascending=False)
+                .head(8)
+                .index.tolist()
+            )
+            df_req_trend["cat_grp"] = df_req_trend["category"].where(
+                df_req_trend["category"].isin(top_trend_cats),
+                "Other Categories",
+            )
+            df_req_trend_grp = (
+                df_req_trend.groupby(["week_start_date", "cat_grp"], as_index=False)["amount"]
+                .sum()
+            )
+            palette = [BRAND, AMBER, BLUE, GREEN, PURPLE, TEAL, "#f472b6", "#fb923c", "#64748b"]
+            cat_order = top_trend_cats + (["Other Categories"] if "Other Categories" in df_req_trend_grp["cat_grp"].values else [])
+            fig_rtrend = go.Figure()
+            for idx_c, cat in enumerate(cat_order):
+                sub = df_req_trend_grp[df_req_trend_grp["cat_grp"] == cat]
+                if sub.empty:
+                    continue
+                fig_rtrend.add_bar(
+                    x=sub["week_start_date"],
+                    y=sub["amount"],
+                    name=cat,
+                    marker_color=palette[idx_c % len(palette)],
+                    hovertemplate=f"<b>{html.escape(cat)}</b><br>Week of %{{x}}<br>₦%{{y:,.0f}}<extra></extra>",
+                )
+            if date_scope == "Follow top period":
+                vline(fig_rtrend, "week_start_date", df_req_trend_grp)
+            fig_rtrend.update_layout(**LAY, barmode="stack", height=350, xaxis_title="Week", yaxis_title="Approved Spend (₦)", yaxis_tickformat=",.0f")
+            st.plotly_chart(fig_rtrend, use_container_width=True)
+        else:
+            st.markdown('<div class="no-data">No weekly trend data available for this range.</div>', unsafe_allow_html=True)
+
+        # ── Section 4: Largest Outstanding Requisitions (Aging) + Top N Period Requisitions ──
+        st.markdown(
+            f'<div class="sec-hdr">⏳ Largest Outstanding Requisitions (Approved up to {eff_end.strftime("%d %b %Y")} · Aging Analysis)</div>',
+            unsafe_allow_html=True,
+        )
+        p_out = p_req.copy()
+        p_out["as_of_end"] = eff_end
+        df_aging = pd.DataFrame(fetch_all(f"""
+            SELECT
+                req.req_no,
+                req.date_approved,
+                {ent_expr} AS entity,
+                req.site,
+                req.item_service AS category,
+                req.description,
+                req.outstanding_ngn AS outstanding,
+                (%(as_of_end)s::date - req.date_approved) AS days_since_approval
+            FROM requisitions req
+            WHERE req.date_approved <= %(as_of_end)s
+              AND req.outstanding_ngn > 0
+              AND {filter_sql}
+            ORDER BY req.outstanding_ngn DESC
+            LIMIT {int(top_n)}
+        """, p_out))
+
+        if not df_aging.empty:
+            aging_rows_html = []
+            for idx_r, (_, r) in enumerate(df_aging.iterrows()):
+                days = int(r["days_since_approval"] or 0)
+                day_col = "#f87171" if days >= 90 else ("#fbbf24" if days >= 30 else "#94a3b8")
+                bg = "#1a1d27" if idx_r % 2 == 0 else "#161824"
+                aging_rows_html.append(
+                    f'<tr style="background:{bg};">'
+                    f'<td style="padding:8px 10px;font-weight:600;color:#60a5fa;white-space:nowrap;">{html.escape(str(r["req_no"]))}</td>'
+                    f'<td style="padding:8px 10px;color:#94a3b8;white-space:nowrap;">{r["date_approved"]}</td>'
+                    f'<td style="padding:8px 10px;font-weight:700;color:#fbbf24;">{html.escape(str(r["entity"]))}</td>'
+                    f'<td style="padding:8px 10px;font-weight:600;color:#f1f5f9;">{html.escape(str(r["site"]))}</td>'
+                    f'<td style="padding:8px 10px;color:#a78bfa;">{html.escape(str(r["category"]))}</td>'
+                    f'<td style="padding:8px 10px;color:#cbd5e1;">{html.escape(str(r["description"] or ""))}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;font-weight:700;color:#f87171;white-space:nowrap;">₦{float(r["outstanding"]):,.0f}</td>'
+                    f'<td style="padding:8px 10px;text-align:right;font-weight:700;color:{day_col};white-space:nowrap;">{days:,} d</td>'
+                    f'</tr>'
+                )
+            st.markdown(f"""
+                <div style="overflow-x:auto;border-radius:10px;border:1px solid #2a2d3a;margin-top:6px;">
+                  <table style="width:100%;border-collapse:collapse;font-size:12px;font-family:Inter,sans-serif;">
+                    <thead>
+                      <tr style="background:#252836;">
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Req No.</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Approved</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Entity</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Site</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Item / Service</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Description</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Outstanding (₦)</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Age</th>
+                      </tr>
+                    </thead>
+                    <tbody>{"".join(aging_rows_html)}</tbody>
+                  </table>
+                </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown('<div class="no-data">No outstanding requisitions up to this period end.</div>', unsafe_allow_html=True)
+
+        # Top N Largest Requisitions (Selected Period)
+        st.markdown(f'<div class="sec-hdr">🏆 Top {top_n} Largest Requisitions (Selected Period)</div>', unsafe_allow_html=True)
+        df_top10 = pd.DataFrame(fetch_all(f"""
+            SELECT
+                req.req_no,
+                req.date_approved,
+                {ent_expr} AS entity,
+                req.site,
+                req.item_service AS category,
+                req.raised_by,
+                req.description,
+                req.amount_incl_vat_ngn AS amount,
+                req.outstanding_ngn AS outstanding,
+                req.status
+            FROM requisitions req
+            WHERE {req_cur_wh} AND {filter_sql}
+            ORDER BY req.amount_incl_vat_ngn DESC
+            LIMIT {int(top_n)}
+        """, p_req))
+
+        if not df_top10.empty:
+            top_rows_html = "".join([
+                f'<tr style="background:{"#1a1d27" if i % 2 == 0 else "#161824"};">'
+                f'<td style="padding:8px 10px;font-weight:600;color:#60a5fa;white-space:nowrap;">{html.escape(str(r["req_no"]))}</td>'
+                f'<td style="padding:8px 10px;color:#94a3b8;white-space:nowrap;">{r["date_approved"]}</td>'
+                f'<td style="padding:8px 10px;font-weight:700;color:#fbbf24;">{html.escape(str(r["entity"]))}</td>'
+                f'<td style="padding:8px 10px;font-weight:600;color:#f1f5f9;">{html.escape(str(r["site"]))}</td>'
+                f'<td style="padding:8px 10px;color:#a78bfa;">{html.escape(str(r["category"]))}</td>'
+                f'<td style="padding:8px 10px;color:#cbd5e1;">{html.escape(str(r["description"] or ""))}</td>'
+                f'<td style="padding:8px 10px;text-align:right;font-weight:700;color:#f1f5f9;white-space:nowrap;">₦{float(r["amount"]):,.0f}</td>'
+                f'<td style="padding:8px 10px;text-align:right;color:{"#f87171" if float(r["outstanding"]) > 0 else "#34d399"};white-space:nowrap;">₦{float(r["outstanding"]):,.0f}</td>'
+                f'<td style="padding:8px 10px;text-align:center;color:{"#34d399" if r["status"] == "Paid" else ("#fbbf24" if r["status"] == "Part-paid" else "#f87171")};font-weight:600;">{html.escape(str(r["status"]))}</td></tr>'
+                for i, (_, r) in enumerate(df_top10.iterrows())
+            ])
+            st.markdown(f"""
+                <div style="overflow-x:auto;border-radius:10px;border:1px solid #2a2d3a;margin-top:6px;">
+                  <table style="width:100%;border-collapse:collapse;font-size:12px;font-family:Inter,sans-serif;">
+                    <thead>
+                      <tr style="background:#252836;">
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Req No.</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Approved</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Entity</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Site</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Item / Service</th>
+                        <th style="padding:9px 10px;text-align:left;color:#64748b;font-size:10px;text-transform:uppercase;">Description</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Amount (₦)</th>
+                        <th style="padding:9px 10px;text-align:right;color:#64748b;font-size:10px;text-transform:uppercase;">Outstanding</th>
+                        <th style="padding:9px 10px;text-align:center;color:#64748b;font-size:10px;text-transform:uppercase;">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>{top_rows_html}</tbody>
+                  </table>
+                </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown('<div class="no-data">No requisitions found for this period.</div>', unsafe_allow_html=True)
+
+        # ── Section 5: Searchable & Downloadable Requisition Register ────────
+        st.markdown('<div class="sec-hdr">📋 Requisition Register (Selected Period)</div>', unsafe_allow_html=True)
+        df_reg = pd.DataFrame(fetch_all(f"""
+            SELECT
+                req.req_no AS "Req No.",
+                req.date_raised AS "Date Raised",
+                req.date_approved AS "Date Approved",
+                {ent_expr} AS "Entity",
+                {proj_expr} AS "Project",
+                req.site AS "Site",
+                req.item_service AS "Item / Service",
+                {coa_expr} AS "COA Account",
+                req.raised_by AS "Raised By",
+                req.approved_by AS "Approved By",
+                req.description AS "Description",
+                req.amount_incl_vat_ngn AS "Amount incl. VAT (₦)",
+                req.wht_ngn AS "WHT (₦)",
+                req.amount_paid_ngn AS "Amount Paid (₦)",
+                req.outstanding_ngn AS "Outstanding (₦)",
+                req.status AS "Status",
+                {paid_from_expr} AS "Paid From",
+                {pay_id_expr} AS "Payables Line ID"
+            FROM requisitions req
+            WHERE {req_cur_wh} AND {filter_sql}
+            ORDER BY req.date_approved DESC, req.amount_incl_vat_ngn DESC
+        """, p_req))
+
+        if not df_reg.empty:
+            rq = st.text_input(
+                "🔍 Search requisitions (Req No., entity, project, site, COA account, description, requester...)",
+                placeholder="Type to filter...",
+                key="req_search",
+            )
+            if rq:
+                mask = df_reg.astype(str).apply(lambda row: rq.lower() in " ".join(row).lower(), axis=1)
+                df_reg_f = df_reg[mask]
             else:
-                st.markdown('<div class="no-data">No requisition records for the selected period.</div>', unsafe_allow_html=True)
+                df_reg_f = df_reg
+
+            dl_col, info_col = st.columns([1, 4])
+            with dl_col:
+                st.download_button(
+                    "📥 Download CSV",
+                    data=df_reg_f.to_csv(index=False),
+                    file_name=f"requisitions_{eff_start}_{eff_end}.csv",
+                    mime="text/csv",
+                    key="dl_requisitions",
+                )
+            with info_col:
+                st.markdown(
+                    f'<div style="color:#94a3b8;font-size:12px;padding-top:8px;">'
+                    f'Showing {min(len(df_reg_f), 500):,} of {len(df_reg_f):,} matching records '
+                    f'(total in period: {len(df_reg):,})</div>',
+                    unsafe_allow_html=True,
+                )
+
+            st.dataframe(df_reg_f.head(500), use_container_width=True, hide_index=True)
+        else:
+            st.markdown('<div class="no-data">No requisition records for the selected period.</div>', unsafe_allow_html=True)
 

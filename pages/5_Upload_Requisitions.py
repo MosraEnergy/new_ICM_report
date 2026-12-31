@@ -1,6 +1,7 @@
 """
-pages/5_Upload_Requisitions.py — Upload Cumulative YTD Requisition Report
-Replaces the stored YTD register for the workbook's report year in a single transaction
+pages/5_Upload_Requisitions.py — Upload Multi-Year Requisition Report (2025+)
+Parses the 'Req List' sheet (regardless of how many other sheets the workbook contains)
+and replaces only the approval years present in the uploaded file in a single transaction
 so weekly payment status updates (Outstanding -> Part-paid -> Paid) stay in sync.
 """
 
@@ -8,7 +9,7 @@ import pandas as pd
 import psycopg2.extras
 import streamlit as st
 
-from utils.db import fetch_one, transaction
+from utils.db import fetch_all, fetch_one, transaction
 from utils.parsers import parse_requisition_excel
 
 st.set_page_config(page_title="Upload Requisitions · Mosra Energy", layout="wide")
@@ -70,18 +71,19 @@ def kpi(col, label, value):
     )
 
 
-st.markdown("## 💰 Upload Requisition Report (YTD)")
+st.markdown("## 💰 Upload Requisition Report (2025+ Register)")
 st.markdown(
-    "Upload the weekly cumulative **Report on Requisition** workbook (`.xlsx`). "
-    "Data is parsed from **`Req Register YTD`** across all sites "
-    "(**TRCM, IFCM, AOCM, Dekina, Pambegua**). Uploading refreshes the entire "
-    "detected report year so updated payment statuses and balances stay synchronized."
+    "Upload the cumulative **Report on Requisition** workbook (`.xlsx`). "
+    "Data is parsed directly from the **`Req List`** sheet across all entities and project sites "
+    "(any additional dashboard, weekly, COA, or payables sheets in the workbook are safely ignored). "
+    "Uploading refreshes **only the approval years present in the uploaded file** (2025 onward) "
+    "so updated payment statuses and balances stay synchronized."
 )
 
 uploaded = st.file_uploader(
     "Upload Requisition Report workbook (.xlsx)",
     type=["xlsx"],
-    help="Must contain the 'Req Register YTD' sheet.",
+    help="Must contain the 'Req List' sheet. Additional sheets are allowed and ignored.",
 )
 
 if not uploaded:
@@ -100,6 +102,14 @@ except Exception as exc:
 for r in rows:
     r["source_filename"] = uploaded.name
 
+years_covered = summary["years"]
+years_label = ", ".join(str(y) for y in years_covered)
+
+st.caption(
+    f"Parsed worksheet **`{summary['sheet_name']}`** "
+    f"(workbook contains {summary['sheet_count']} sheet(s))."
+)
+
 if warnings:
     with st.expander(f"⚠️ {len(warnings)} parsing notice(s)"):
         for w in warnings:
@@ -108,10 +118,10 @@ if warnings:
 # ── Summary KPIs ─────────────────────────────────────────────────────────────
 st.markdown('<div class="section-header">Workbook Summary</div>', unsafe_allow_html=True)
 c1, c2, c3, c4 = st.columns(4)
-kpi(c1, "Report Year", str(summary["report_year"]))
+kpi(c1, "Approval Year(s)", years_label)
 kpi(c2, "Line Items / Unique Reqs", f"{summary['row_count']:,} / {summary['unique_req_count']:,}")
 kpi(c3, "Approved Period", f"{summary['date_approved_min']} → {summary['date_approved_max']}")
-kpi(c4, "Sites Detected", ", ".join(summary["sites"]))
+kpi(c4, "Entities / Sites", f"{len(summary['entities']):,} entities · {len(summary['sites']):,} sites")
 
 m1, m2, m3, m4 = st.columns(4)
 kpi(m1, "Total Approved (incl. VAT)", f"₦{summary['calc_total_ngn']:,.2f}")
@@ -120,31 +130,47 @@ kpi(m3, "Total Outstanding", f"₦{summary['calc_outstanding_ngn']:,.2f}")
 pay_rate = (summary["calc_paid_ngn"] / summary["calc_total_ngn"] * 100) if summary["calc_total_ngn"] else 0.0
 kpi(m4, "Payment Rate", f"{pay_rate:.1f}%")
 
-# Reconciliation check against top summary table in workbook
-if summary["stated_total_ngn"] is not None:
-    diff_total = abs(summary["calc_total_ngn"] - summary["stated_total_ngn"])
-    diff_paid = abs(summary["calc_paid_ngn"] - (summary["stated_paid_ngn"] or 0.0))
-    diff_out = abs(summary["calc_outstanding_ngn"] - (summary["stated_outstanding_ngn"] or 0.0))
-    if diff_total <= 1.0 and diff_paid <= 1.0 and diff_out <= 1.0:
-        st.success(
-            f"✅ Reconciled cleanly with workbook summary table: "
-            f"₦{summary['calc_total_ngn']:,.2f} approved · "
-            f"₦{summary['calc_paid_ngn']:,.2f} paid · "
-            f"₦{summary['calc_outstanding_ngn']:,.2f} outstanding."
-        )
-    else:
-        st.warning(
-            f"⚠️ Minor variance vs. workbook summary row — "
-            f"Total diff: ₦{diff_total:,.2f} | Paid diff: ₦{diff_paid:,.2f} | Outstanding diff: ₦{diff_out:,.2f}."
-        )
-
 # ── Breakdown Previews ───────────────────────────────────────────────────────
 df_preview = pd.DataFrame(rows)
 
 st.markdown('<div class="section-header">Breakdown Preview</div>', unsafe_allow_html=True)
-col_s, col_c = st.columns(2)
-with col_s:
-    st.markdown("**By Site**")
+tab_yr, tab_ent, tab_site, tab_cat = st.tabs([
+    "📅 By Year",
+    "🏢 By Entity",
+    "📍 By Site",
+    "🗂️ By Item / Service",
+])
+
+with tab_yr:
+    yr_df = (
+        df_preview.groupby("report_year", as_index=False)
+        .agg(
+            Line_Items=("req_no", "count"),
+            Unique_Reqs=("req_no", "nunique"),
+            Approved_NGN=("amount_incl_vat_ngn", "sum"),
+            WHT_NGN=("wht_ngn", "sum"),
+            Paid_NGN=("amount_paid_ngn", "sum"),
+            Outstanding_NGN=("outstanding_ngn", "sum"),
+        )
+        .sort_values("report_year", ascending=False)
+    )
+    st.dataframe(yr_df, use_container_width=True, hide_index=True)
+
+with tab_ent:
+    ent_df = (
+        df_preview.groupby("entity", as_index=False)
+        .agg(
+            Line_Items=("req_no", "count"),
+            Unique_Reqs=("req_no", "nunique"),
+            Approved_NGN=("amount_incl_vat_ngn", "sum"),
+            Paid_NGN=("amount_paid_ngn", "sum"),
+            Outstanding_NGN=("outstanding_ngn", "sum"),
+        )
+        .sort_values("Approved_NGN", ascending=False)
+    )
+    st.dataframe(ent_df, use_container_width=True, hide_index=True)
+
+with tab_site:
     site_df = (
         df_preview.groupby("site", as_index=False)
         .agg(
@@ -158,12 +184,12 @@ with col_s:
     )
     st.dataframe(site_df, use_container_width=True, hide_index=True)
 
-with col_c:
-    st.markdown("**By Item / Service Category**")
+with tab_cat:
     cat_df = (
         df_preview.groupby("item_service", as_index=False)
         .agg(
             Line_Items=("req_no", "count"),
+            Unique_Reqs=("req_no", "nunique"),
             Approved_NGN=("amount_incl_vat_ngn", "sum"),
             Paid_NGN=("amount_paid_ngn", "sum"),
             Outstanding_NGN=("outstanding_ngn", "sum"),
@@ -176,21 +202,36 @@ with st.expander("Preview first 50 parsed rows"):
     st.dataframe(df_preview.head(50), use_container_width=True, hide_index=True)
 
 # ── Existing Records Check & Save ────────────────────────────────────────────
-report_year = summary["report_year"]
-existing_count = 0
+existing_by_year: dict[int, int] = {}
 table_missing = False
+schema_outdated = False
+required_db_cols = {"entity", "project", "coa_account", "paid_from", "payables_line_id"}
+
 try:
-    res = fetch_one(
-        "SELECT COUNT(*) AS cnt FROM requisitions WHERE report_year = %s",
-        (report_year,),
-    )
-    existing_count = int(res["cnt"]) if res else 0
-except Exception as exc:
-    if "requisitions" in str(exc).lower() and ("does not exist" in str(exc).lower() or "undefined" in str(exc).lower()):
+    tbl_check = fetch_one("SELECT to_regclass('public.requisitions') AS tbl")
+    if not tbl_check or not tbl_check.get("tbl"):
         table_missing = True
     else:
-        st.error(f"❌ Database check failed: {exc}")
-        st.stop()
+        col_rows = fetch_all(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'requisitions'"
+        )
+        existing_cols = {r["column_name"] for r in col_rows}
+        if not required_db_cols.issubset(existing_cols):
+            schema_outdated = True
+        else:
+            yr_rows = fetch_all(
+                "SELECT report_year, COUNT(*) AS cnt "
+                "FROM requisitions "
+                "WHERE report_year IN %s "
+                "GROUP BY report_year "
+                "ORDER BY report_year",
+                (tuple(years_covered),),
+            )
+            existing_by_year = {int(r["report_year"]): int(r["cnt"]) for r in yr_rows}
+except Exception as exc:
+    st.error(f"❌ Database check failed: {exc}")
+    st.stop()
 
 if table_missing:
     st.error(
@@ -199,40 +240,54 @@ if table_missing:
     )
     st.stop()
 
-if existing_count > 0:
+if schema_outdated:
+    st.error(
+        "❌ The `requisitions` table is missing new template columns "
+        "(`entity`, `project`, `coa_account`, `paid_from`, `payables_line_id`). "
+        "Please run `python db_setup.py` to apply the non-destructive schema update, then refresh this page."
+    )
+    st.stop()
+
+existing_total = sum(existing_by_year.values())
+if existing_total > 0:
+    yr_detail = ", ".join(f"{yr}: {cnt:,}" for yr, cnt in sorted(existing_by_year.items()))
     st.info(
-        f"ℹ️ **{existing_count:,}** requisition records already exist for **{report_year}**. "
-        "Saving will replace that year's YTD register with this latest cumulative file."
+        f"ℹ️ **{existing_total:,}** existing requisition record(s) found for approval year(s) **{years_label}** "
+        f"({yr_detail}). Saving will replace only those year(s) while preserving any other years in the database."
     )
     confirm_replace = st.checkbox(
-        f"Replace existing {report_year} YTD requisition records ({existing_count:,} rows)",
+        f"Replace existing requisition records for {years_label} ({existing_total:,} rows)",
         value=True,
     )
 else:
     confirm_replace = True
 
-if st.button("💾 Save / Refresh YTD Requisitions", type="primary", disabled=not confirm_replace):
+if st.button("💾 Save / Refresh Requisitions", type="primary", disabled=not confirm_replace):
     try:
         with transaction() as conn:
             cur = conn.cursor()
-            if existing_count > 0:
+            if existing_total > 0:
                 cur.execute(
-                    "DELETE FROM requisitions WHERE report_year = %s",
-                    (report_year,),
+                    "DELETE FROM requisitions WHERE report_year IN %s",
+                    (tuple(years_covered),),
                 )
 
             insert_sql = """
                 INSERT INTO requisitions (
                     sn, req_no, date_raised, date_approved,
-                    site, raised_by, approved_by, description, qty_stated,
-                    amount_incl_vat_ngn, wht_ngn, item_service,
+                    entity, project, site, raised_by, approved_by,
+                    description, qty_stated,
+                    amount_incl_vat_ngn, wht_ngn, item_service, coa_account,
                     amount_paid_ngn, outstanding_ngn, status,
+                    paid_from, payables_line_id,
                     report_year, source_filename
                 ) VALUES (
                     %(sn)s, %(req_no)s, %(date_raised)s, %(date_approved)s,
-                    %(site)s, %(raised_by)s, %(approved_by)s, %(description)s, %(qty_stated)s,
-                    %(amount_incl_vat_ngn)s, %(wht_ngn)s, %(item_service)s,
+                    %(entity)s, %(project)s, %(site)s, %(raised_by)s, %(approved_by)s,
+                    %(description)s, %(qty_stated)s,
+                    %(amount_incl_vat_ngn)s, %(wht_ngn)s, %(item_service)s, %(coa_account)s,
                     %(amount_paid_ngn)s, %(outstanding_ngn)s, %(status)s,
+                    %(paid_from)s, %(payables_line_id)s,
                     %(report_year)s, %(source_filename)s
                 )
             """
@@ -240,7 +295,7 @@ if st.button("💾 Save / Refresh YTD Requisitions", type="primary", disabled=no
 
         st.success(
             f"✅ Saved **{len(rows):,}** requisition line items "
-            f"({summary['unique_req_count']:,} unique requisitions) for **{report_year}**."
+            f"({summary['unique_req_count']:,} unique requisitions) for approval year(s) **{years_label}**."
         )
     except Exception as exc:
         st.error(f"❌ Database error — no changes were saved: {exc}")
